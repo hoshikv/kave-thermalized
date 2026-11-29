@@ -124,6 +124,7 @@ pub struct WorkerGroup {
 impl WorkerGroup {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        crate::power_gate::wake_all();
         for thread in &self.threads {
             thread.unpark();
         }
@@ -190,6 +191,9 @@ pub fn start(
             let mut state = AlgoState::new(algo.count(), algo.devices.len());
             let mut first = true;
             while !stop.load(Ordering::Relaxed) {
+                if !crate::power_gate::wait_until_active(&stop) {
+                    break;
+                }
                 match evaluate(
                     &algo, &mut state, &sensors, &devices, dry_run, algo_id, verbose,
                 ) {
@@ -202,6 +206,9 @@ pub fn start(
                         }
                     }
                     Err(error) => eprintln!("{}: {error}", algo.name),
+                }
+                if !crate::power_gate::is_active() {
+                    continue;
                 }
                 let delay = if first {
                     first = false;

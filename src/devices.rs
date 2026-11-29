@@ -225,6 +225,22 @@ impl DeviceStore {
                 s.contains("constant_charge_current") || s.contains("charge_control_limit")
             });
         if !dry_run && is_charging_device && cosmic_charging_override_active() {
+            // If we previously wrote a safety throttle to this charging device and the
+            // battery has since cooled back below the safety ceiling, release our stale
+            // limit so charging wattage can ramp back up instead of staying stuck.
+            if device.last.is_some() && device.last != Some(device.def_target) {
+                let reset_applied = self.apply_battery_scale(name, device.def_target);
+                if let Some(path) = &device.path {
+                    let payload = if let Some(write_name) = &device.write_name {
+                        format!("{write_name} {reset_applied}")
+                    } else {
+                        format!("{reset_applied}")
+                    };
+                    let _ = fs::write(path, payload);
+                }
+                device.last = None;
+                device.last_applied = None;
+            }
             return Ok(0);
         }
         if device.last == Some(effective) && device.last_applied == Some(applied) {
@@ -393,9 +409,7 @@ fn read_cpu_levels(root: &Path, name: &str) -> Vec<i64> {
 const COSMIC_CHARGING_OVERRIDE: &str = "/data/vendor/kave_cosmic/charging_override";
 const BATTERY_TEMP_PATH: &str = "/sys/class/power_supply/battery/temp";
 const SCONFIG_PATH: &str = "/sys/class/thermal/thermal_message/sconfig";
-const SCREEN_STATE_PATH: &str = "/sys/class/thermal/thermal_message/screen_state";
-const BATTERY_SAFETY_TEMP_DECIC: i32 = 445; // 44.5 C safety ceiling (screen off / gaming)
-const BALANCED_SCREEN_ON_CHG_TEMP_DECIC: i32 = 395; // 39.5 C cool charging ceiling when screen ON in Balanced
+const BATTERY_SAFETY_TEMP_DECIC: i32 = 445; // 44.5 C safety ceiling
 const BALANCED_SMOOTH_TEMP_DECIC: i32 = 425; // 42.5 C real battery ceiling for b88dc9a 2.57/2.67 GHz max cap
 const CPU3_B88DC9A_MAX_KHZ: i64 = 2_572_800; // Exact b88dc9a step 0 (2.57 GHz Gold max, idles at 633 MHz)
 const CPU7_B88DC9A_MAX_KHZ: i64 = 2_668_800; // Exact b88dc9a step 0 (2.67 GHz Prime max, idles at 633 MHz)
@@ -411,13 +425,6 @@ fn read_sconfig() -> i32 {
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(0)
-}
-
-fn is_screen_on_sysfs() -> bool {
-    fs::read_to_string(SCREEN_STATE_PATH)
-        .ok()
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
 }
 
 /// Preserves exact b88dc9a CPU max ceiling (cpu3=2.57 GHz, cpu7=2.67 GHz) below 42.5C battery
@@ -458,12 +465,7 @@ fn cosmic_charging_override_active() -> bool {
     if !enabled {
         return false;
     }
-    let ceiling = if read_sconfig() == 0 && is_screen_on_sysfs() {
-        BALANCED_SCREEN_ON_CHG_TEMP_DECIC
-    } else {
-        BATTERY_SAFETY_TEMP_DECIC
-    };
-    read_battery_temp_decic().unwrap_or(0) < ceiling
+    read_battery_temp_decic().unwrap_or(0) < BATTERY_SAFETY_TEMP_DECIC
 }
 
 pub fn is_cpu_name(name: &str) -> bool {

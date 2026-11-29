@@ -5,6 +5,7 @@ mod devices;
 mod hal;
 mod idle_fps;
 mod mi_thermald;
+mod power_gate;
 mod sensors;
 mod sysfs;
 mod thermal_sensors;
@@ -188,6 +189,8 @@ fn main() {
     sensors_set.log_missing();
     let mut publish_cache = PublishCache::new(Arc::clone(&raw_cache));
 
+    power_gate::init(&SHUTDOWN);
+
     let options = mi_thermald::Options {
         raw_cache: Some(raw_cache),
         ..mi_thermald::Options::default()
@@ -206,10 +209,14 @@ fn main() {
     idle_fps::spawn(&SHUTDOWN);
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
+        if !power_gate::wait_until_active(&SHUTDOWN) {
+            break;
+        }
         publish(&shared, &mut sensors_set, &mut publish_cache);
-        std::thread::sleep(Duration::from_millis(TICK_MS));
+        power_gate::sleep_active(Duration::from_millis(TICK_MS), &SHUTDOWN);
     }
 
+    power_gate::notify_shutdown();
     if let Some(engine) = mi_engine.as_mut() {
         engine.stop();
     }

@@ -102,6 +102,7 @@ impl Engine {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        crate::power_gate::wake_all();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -180,9 +181,15 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     // Startup loads the default config (Balanced: sconfig 0 / -1); treat both -1 and 0 as default.
     let mut last: i64 = read_i64(&sconfig).unwrap_or(0).max(0);
     while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(500));
+        if !crate::power_gate::wait_until_active(&stop) {
+            break;
+        }
+        crate::power_gate::sleep_active(Duration::from_millis(500), &stop);
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if !crate::power_gate::is_active() {
+            continue;
         }
         if !args.dry_run {
             if let Some(mode) = mode_watcher.poll() {
