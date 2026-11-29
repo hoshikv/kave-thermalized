@@ -210,11 +210,7 @@ impl DeviceStore {
                 chosen = chosen.max(limit);
             }
         }
-        let effective = if dry_run {
-            chosen
-        } else {
-            apply_ui_smooth_cpu_floor(name, chosen)
-        };
+        let effective = chosen;
         let applied = self.apply_battery_scale(name, effective);
         // Respect Kave Cosmic Charging Control Speed override while battery temp < 45.0C
         // (prevents both WiredTherma and SIC from fighting 18W/33W/MAX; safety guard resumes at >=45C).
@@ -396,9 +392,6 @@ const SCONFIG_PATH: &str = "/sys/class/thermal/thermal_message/sconfig";
 const SCREEN_STATE_PATH: &str = "/sys/class/thermal/thermal_message/screen_state";
 const BATTERY_SAFETY_TEMP_DECIC: i32 = 445; // 44.5 C safety ceiling (screen off / gaming)
 const BALANCED_SCREEN_ON_CHG_TEMP_DECIC: i32 = 395; // 39.5 C cool charging ceiling when screen ON in Balanced
-const BALANCED_COOL_TEMP_DECIC: i32 = 410; // 41.0 C smooth ceiling for Balanced CPU floor
-const CPU3_SMOOTH_FLOOR_KHZ: i64 = 2_572_800; // 2.57 GHz Gold floor below 41.0C (matches non-janky b88dc9a)
-const CPU7_SMOOTH_FLOOR_KHZ: i64 = 2_668_800; // 2.66 GHz Prime floor below 41.0C (matches non-janky b88dc9a)
 
 fn read_battery_temp_decic() -> Option<i32> {
     fs::read_to_string(BATTERY_TEMP_PATH)
@@ -418,52 +411,6 @@ fn is_screen_on_sysfs() -> bool {
         .ok()
         .map(|s| s.trim() == "1")
         .unwrap_or(false)
-}
-
-fn apply_ui_smooth_cpu_floor(name: &str, freq_khz: i64) -> i64 {
-    if name == "gpu" {
-        if freq_khz <= 0 {
-            return freq_khz;
-        }
-        let sconfig = read_sconfig();
-        if sconfig == 5 {
-            return freq_khz;
-        }
-        let limit_decic = match sconfig {
-            0 | -1 => BALANCED_COOL_TEMP_DECIC,
-            501 => 460,
-            _ => BATTERY_SAFETY_TEMP_DECIC,
-        };
-        return match read_battery_temp_decic() {
-            Some(t) if t < limit_decic => 0,
-            _ => freq_khz,
-        };
-    }
-    if freq_khz <= 0 {
-        return freq_khz;
-    }
-    let floor = match name {
-        "cpu3" => CPU3_SMOOTH_FLOOR_KHZ,
-        "cpu7" => CPU7_SMOOTH_FLOOR_KHZ,
-        _ => return freq_khz,
-    };
-    if freq_khz >= floor {
-        return freq_khz;
-    }
-    // Keep full throttling in Battery Saver (sconfig=5) or once Balanced exceeds 41.0C.
-    let sconfig = read_sconfig();
-    if sconfig == 5 {
-        return freq_khz;
-    }
-    let limit_decic = match sconfig {
-        0 | -1 => BALANCED_COOL_TEMP_DECIC, // Balanced: 41.0C smooth ceiling
-        501 => 460,                         // Performance: 46.0C ceiling
-        _ => BATTERY_SAFETY_TEMP_DECIC,     // Pro Gamer / other
-    };
-    match read_battery_temp_decic() {
-        Some(t) if t < limit_decic => floor,
-        _ => freq_khz,
-    }
 }
 
 fn cosmic_charging_override_active() -> bool {

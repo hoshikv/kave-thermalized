@@ -53,27 +53,17 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
         return;
     };
 
-    let Ok(mut touch_file) = File::open(&touch_path) else {
-        crate::klog(&format!("idle-fps: failed to open {}", touch_path.display()));
-        return;
-    };
-
-    // Set non-blocking so we can drain queued input_event bursts cleanly after poll().
-    let fd = touch_file.as_raw_fd();
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
+    // Lazily open touchscreen evdev ONLY while idle-fps 60Hz drop is actively enabled,
+    // so when idle-fps is OFF (default 120Hz) we hold zero fd on /dev/input/event7 and
+    // never cause evdev buffer copies in [irq/322-xiaomi_tpgoodix_ts].
+    let mut touch_file: Option<File> = None;
 
     // Optional power-key device (e.g. pmic_pwrkey) for instant wake-from-screen-off detection.
-    let mut pwrkey_file = find_pwrkey_path().and_then(|p| open_nonblock(&p));
+    let mut pwrkey_file: Option<File> = None;
 
     crate::klog(&format!(
-        "idle-fps active: touch={} pwrkey={} timeout={}ms",
+        "idle-fps ready: touch_dev={} timeout={}ms",
         touch_path.display(),
-        pwrkey_file.is_some(),
         idle_timeout.as_millis()
     ));
 
@@ -90,24 +80,53 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
         let now = Instant::now();
         if now.duration_since(last_state_check) >= Duration::from_secs(2) {
             last_state_check = now;
+            let want_idle_drop = settings.should_idle_drop();
+            let locked_mode = settings.locked_mode();
+
+            // Release input devices & sleep quietly when neither idle-drop nor 60/90Hz lock is active.
+            if !want_idle_drop && locked_mode.is_none() {
+                if touch_file.is_some() {
+                    touch_file = None;
+                    pwrkey_file = None;
+                }
+                if in_idle_60 && is_screen_on() {
+                    let _ = sf.set_mode(MODE_ACTIVE_120HZ);
+                    let _ = sf.set_mode(MODE_RELEASE_OVERRIDE);
+                    in_idle_60 = false;
+                }
+                if applied_locked_mode.is_some() {
+                    if is_screen_on() {
+                        let _ = sf.set_mode(MODE_RELEASE_OVERRIDE);
+                    }
+                    applied_locked_mode = None;
+                }
+                thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+
             if !is_screen_on() {
-                // Screen is off: never call SurfaceFlinger. Block in poll() on power key
-                // (up to 5s) for instant wake detection with near-zero CPU wakeups.
                 was_screen_on = false;
                 wait_while_screen_off(pwrkey_file.as_mut(), &mut drain_buf, shutdown);
                 last_state_check = Instant::now() - Duration::from_secs(10);
                 continue;
             }
 
-            // Screen just transitioned OFF -> ON: drain stale events and restore 120Hz immediately.
+            if want_idle_drop && touch_file.is_none() {
+                touch_file = open_nonblock(&touch_path);
+                pwrkey_file = find_pwrkey_path().and_then(|p| open_nonblock(&p));
+            }
+
+            // Screen just transitioned OFF -> ON: drain stale events and restore mode immediately.
             if !was_screen_on {
                 was_screen_on = true;
                 in_idle_60 = false;
-                drain_fd(&mut touch_file, &mut drain_buf);
-                if let Some(f) = pwrkey_file.as_mut() {
-                    drain_fd(f, &mut drain_buf);
+                if let Some(tf) = touch_file.as_mut() {
+                    drain_fd(tf, &mut drain_buf);
                 }
-                if let Some(locked) = settings.locked_mode() {
+                if let Some(pf) = pwrkey_file.as_mut() {
+                    drain_fd(pf, &mut drain_buf);
+                }
+                if let Some(locked) = locked_mode {
                     thread::sleep(Duration::from_millis(120));
                     if is_screen_on() && sf.set_mode(locked) {
                         applied_locked_mode = Some(locked);
@@ -121,14 +140,18 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                 last_touch = Instant::now();
             }
 
-            if let Some(locked) = settings.locked_mode() {
+            if let Some(locked) = locked_mode {
+                if touch_file.is_some() {
+                    touch_file = None;
+                    pwrkey_file = None;
+                }
                 if applied_locked_mode != Some(locked) && is_screen_on() {
                     if sf.set_mode(locked) {
                         applied_locked_mode = Some(locked);
                         in_idle_60 = false;
                     }
                 }
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_secs(2));
                 last_touch = Instant::now();
                 last_state_check = Instant::now() - Duration::from_secs(10);
                 continue;
@@ -138,24 +161,15 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                 }
                 applied_locked_mode = None;
             }
-
-            if !settings.should_idle_drop() {
-                if in_idle_60 && is_screen_on() {
-                    let _ = sf.set_mode(MODE_ACTIVE_120HZ);
-                    if sf.set_mode(MODE_RELEASE_OVERRIDE) {
-                        in_idle_60 = false;
-                    }
-                }
-                thread::sleep(Duration::from_secs(2));
-                last_touch = Instant::now();
-                continue;
-            }
         }
 
+        let Some(tf) = touch_file.as_mut() else {
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let fd = tf.as_raw_fd();
+
         if in_idle_60 {
-            // At 60Hz: block in kernel poll() on both touchscreen and power key for instant
-            // (<1ms) wake to 120Hz on first touch OR power-key press (covers screen-off/on
-            // transitions before doze and ColorOS fake-AOD where screen_state stays 1).
             let mut pfds = [
                 libc::pollfd {
                     fd,
@@ -174,7 +188,7 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                 let touch_ev = (pfds[0].revents & libc::POLLIN) != 0;
                 let pwr_ev = nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0;
                 if touch_ev {
-                    drain_fd(&mut touch_file, &mut drain_buf);
+                    drain_fd(tf, &mut drain_buf);
                 }
                 if pwr_ev {
                     if let Some(f) = pwrkey_file.as_mut() {
@@ -183,8 +197,6 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                 }
                 if touch_ev || pwr_ev {
                     if pwr_ev && !is_screen_on() {
-                        // Power key may be waking the panel from screen-off before screen_state
-                        // flips to 1; wait briefly instead of dropping into a 5s screen-off poll.
                         for _ in 0..8 {
                             if shutdown.load(Ordering::Relaxed) || is_screen_on() {
                                 break;
@@ -192,7 +204,6 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                             thread::sleep(Duration::from_millis(50));
                         }
                     }
-                    // Ignore AOD/FOD touches while screen is off.
                     if !is_screen_on() {
                         was_screen_on = false;
                         last_state_check = Instant::now() - Duration::from_secs(10);
@@ -206,10 +217,8 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                 }
             }
         } else {
-            // At 120Hz: never wake at 240Hz during scrolling — sleep 500ms, then drain any
-            // accumulated touch or power-key events in a single non-blocking read.
             thread::sleep(Duration::from_millis(500));
-            let saw_touch = drain_fd(&mut touch_file, &mut drain_buf);
+            let saw_touch = drain_fd(tf, &mut drain_buf);
             let saw_pwr = pwrkey_file
                 .as_mut()
                 .map_or(false, |f| drain_fd(f, &mut drain_buf));
@@ -535,10 +544,11 @@ impl DisplaySettingsCache {
                                         v.trim().parse::<u64>().ok().filter(|&ms| ms >= 500);
                                 }
                                 "refresh_rate" => {
+                                    // Only lock SF hardware config for 60/90Hz; 120Hz uses native
+                                    // DisplayManager 120Hz (zero Binder 1035 backdoor, matching b88dc9a).
                                     self.cosmic_locked_mode = match v.trim() {
                                         "hz60" => Some(MODE_IDLE_60HZ),
                                         "hz90" => Some(MODE_90HZ),
-                                        "hz120" => Some(MODE_ACTIVE_120HZ),
                                         _ => None,
                                     };
                                 }
