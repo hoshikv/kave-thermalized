@@ -159,8 +159,10 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     if !args.dry_run {
         let current = read_i64(&sconfig).unwrap_or(-1);
         let desired = match initial_mode {
+            // Keep kernel sconfig=-1 untouched when booting in Balanced (matches b88dc9a),
+            // only writing 0 if sconfig was previously forced to a non-Balanced mode (>0).
+            Some(ColorOsPowerMode::Balanced) if current <= 0 => None,
             Some(mode) => Some(mode.sconfig()),
-            None if current < 0 => Some(0),
             None => None,
         };
         if let Some(target) = desired {
@@ -175,9 +177,8 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     }
 
     let region_map = region_map_path(&args);
-    // Startup loads the default config (sconfig=0); keep `last = 0` so any
-    // non-zero sconfig (e.g. 6=nolimits, 20=yuanshen, 5=phone) switches immediately.
-    let mut last: i64 = 0;
+    // Startup loads the default config (Balanced: sconfig 0 / -1); treat both -1 and 0 as default.
+    let mut last: i64 = read_i64(&sconfig).unwrap_or(0).max(0);
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(500));
         if stop.load(Ordering::Relaxed) {
@@ -186,7 +187,8 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
         if !args.dry_run {
             if let Some(mode) = mode_watcher.poll() {
                 let target = mode.sconfig();
-                if read_i64(&sconfig) != Some(target) {
+                let cur = read_i64(&sconfig).unwrap_or(-1);
+                if !(target == 0 && cur <= 0) && cur != target {
                     if let Err(err) = fs::write(&sconfig, format!("{target}\n")) {
                         crate::klog(&format!("coloros mode {:?} -> sconfig={target} failed: {err}", mode));
                     } else {
@@ -195,9 +197,10 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
                 }
             }
         }
-        let Some(value) = read_i64(&sconfig) else {
+        let Some(raw_value) = read_i64(&sconfig) else {
             continue;
         };
+        let value = if raw_value < 0 { 0 } else { raw_value };
         if value == last {
             continue;
         }

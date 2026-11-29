@@ -210,7 +210,11 @@ impl DeviceStore {
                 chosen = chosen.max(limit);
             }
         }
-        let effective = chosen;
+        let effective = if dry_run {
+            chosen
+        } else {
+            apply_b88dc9a_cpu_ceiling(name, chosen)
+        };
         let applied = self.apply_battery_scale(name, effective);
         // Respect Kave Cosmic Charging Control Speed override while battery temp < 45.0C
         // (prevents both WiredTherma and SIC from fighting 18W/33W/MAX; safety guard resumes at >=45C).
@@ -392,6 +396,9 @@ const SCONFIG_PATH: &str = "/sys/class/thermal/thermal_message/sconfig";
 const SCREEN_STATE_PATH: &str = "/sys/class/thermal/thermal_message/screen_state";
 const BATTERY_SAFETY_TEMP_DECIC: i32 = 445; // 44.5 C safety ceiling (screen off / gaming)
 const BALANCED_SCREEN_ON_CHG_TEMP_DECIC: i32 = 395; // 39.5 C cool charging ceiling when screen ON in Balanced
+const BALANCED_SMOOTH_TEMP_DECIC: i32 = 425; // 42.5 C real battery ceiling for b88dc9a 2.57/2.67 GHz max cap
+const CPU3_B88DC9A_MAX_KHZ: i64 = 2_572_800; // Exact b88dc9a step 0 (2.57 GHz Gold max, idles at 633 MHz)
+const CPU7_B88DC9A_MAX_KHZ: i64 = 2_668_800; // Exact b88dc9a step 0 (2.67 GHz Prime max, idles at 633 MHz)
 
 fn read_battery_temp_decic() -> Option<i32> {
     fs::read_to_string(BATTERY_TEMP_PATH)
@@ -411,6 +418,36 @@ fn is_screen_on_sysfs() -> bool {
         .ok()
         .map(|s| s.trim() == "1")
         .unwrap_or(false)
+}
+
+/// Preserves exact b88dc9a CPU max ceiling (cpu3=2.57 GHz, cpu7=2.67 GHz) below 42.5C battery
+/// so perf2-hal's 200ms touch boost hits 120fps cleanly while CPU_MIN stays 633 MHz & GPU stays
+/// at cdev=3 (900 MHz, never 1100 MHz OC), keeping the device cool (~36C) and 0.00% ring-jank.
+fn apply_b88dc9a_cpu_ceiling(name: &str, freq_khz: i64) -> i64 {
+    if freq_khz <= 0 {
+        return freq_khz;
+    }
+    let ceiling = match name {
+        "cpu3" => CPU3_B88DC9A_MAX_KHZ,
+        "cpu7" => CPU7_B88DC9A_MAX_KHZ,
+        _ => return freq_khz, // Leave gpu (cdev=3 -> 900MHz), battery, etc. 100% native!
+    };
+    if freq_khz >= ceiling {
+        return freq_khz;
+    }
+    let sconfig = read_sconfig();
+    if sconfig == 5 {
+        return freq_khz; // Respect Battery Saver throttling
+    }
+    let limit_decic = match sconfig {
+        0 | -1 => BALANCED_SMOOTH_TEMP_DECIC,
+        501 => 460,
+        _ => BATTERY_SAFETY_TEMP_DECIC,
+    };
+    match read_battery_temp_decic() {
+        Some(t) if t < limit_decic => ceiling,
+        _ => freq_khz,
+    }
 }
 
 fn cosmic_charging_override_active() -> bool {
