@@ -210,7 +210,8 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                         continue;
                     }
                     last_touch = Instant::now();
-                    if sf.set_mode(MODE_RELEASE_OVERRIDE) {
+                    if sf.set_mode(MODE_ACTIVE_120HZ) {
+                        let _ = sf.set_mode(MODE_RELEASE_OVERRIDE);
                         in_idle_60 = false;
                     }
                 }
