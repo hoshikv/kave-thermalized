@@ -100,11 +100,7 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                     }
                     applied_locked_mode = None;
                 }
-                if !is_screen_on() {
-                    crate::power_gate::wait_until_screen_on(shutdown);
-                } else {
-                    thread::sleep(Duration::from_secs(3));
-                }
+                thread::sleep(Duration::from_secs(3));
                 continue;
             }
 
@@ -258,13 +254,6 @@ fn open_nonblock(path: &Path) -> Option<File> {
 }
 
 fn wait_while_screen_off(pwrkey: Option<&mut File>, buf: &mut [u8], shutdown: &AtomicBool) {
-    if !crate::power_gate::is_screen_on_cached() {
-        crate::power_gate::wait_until_screen_on(shutdown);
-        if let Some(file) = pwrkey {
-            drain_fd(file, buf);
-        }
-        return;
-    }
     if let Some(file) = pwrkey {
         let mut pfd = libc::pollfd {
             fd: file.as_raw_fd(),
