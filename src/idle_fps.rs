@@ -145,11 +145,9 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
                     touch_file = None;
                     pwrkey_file = None;
                 }
-                if applied_locked_mode != Some(locked) && is_screen_on() {
-                    if sf.set_mode(locked) {
-                        applied_locked_mode = Some(locked);
-                        in_idle_60 = false;
-                    }
+                if applied_locked_mode != Some(locked) && is_screen_on() && sf.set_mode(locked) {
+                    applied_locked_mode = Some(locked);
+                    in_idle_60 = false;
                 }
                 thread::sleep(Duration::from_secs(2));
                 last_touch = Instant::now();
@@ -221,16 +219,15 @@ fn run(shutdown: &AtomicBool, idle_timeout: Duration) {
             let saw_touch = drain_fd(tf, &mut drain_buf);
             let saw_pwr = pwrkey_file
                 .as_mut()
-                .map_or(false, |f| drain_fd(f, &mut drain_buf));
+                .is_some_and(|f| drain_fd(f, &mut drain_buf));
             if saw_touch || saw_pwr {
                 last_touch = Instant::now();
             } else if last_touch.elapsed() >= settings.effective_timeout(idle_timeout)
                 && is_screen_on()
                 && !is_gpu_busy()
+                && sf.set_mode(MODE_IDLE_60HZ)
             {
-                if sf.set_mode(MODE_IDLE_60HZ) {
-                    in_idle_60 = true;
-                }
+                in_idle_60 = true;
             }
         }
     }
@@ -575,11 +572,13 @@ impl DisplaySettingsCache {
             if self.last_system_mtime != Some(mtime) {
                 self.last_system_mtime = Some(mtime);
                 if let Ok(bytes) = fs::read(&self.system_xml) {
-                    let hp =
-                        abx_setting_value(&bytes, "high_performance_mode_on").as_deref() == Some("1");
+                    let hp = abx_setting_value(&bytes, "high_performance_mode_on").as_deref()
+                        == Some("1");
+                    let speed_mode = abx_setting_value(&bytes, "speed_mode")
+                        .is_some_and(|value| !value.is_empty() && value != "0");
                     let gt =
                         abx_setting_value(&bytes, "gt_mode_state_setting").as_deref() == Some("1");
-                    self.high_perf = hp || gt;
+                    self.high_perf = hp || speed_mode || gt;
                 }
             }
         }
