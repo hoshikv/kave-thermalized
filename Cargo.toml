@@ -2,7 +2,7 @@
 name = "hoshikv_thermal"
 version = "2.0.0"
 edition = "2021"
-description = "hoshikv-thermal: mi_thermald engine + IThermal AIDL HAL for Redmi Turbo 3 (peridot)"
+description = "hoshikv-thermal: mi_thermald engine + IThermal AIDL HAL for Redmi Note 12 Turbo / POCO F5 (marble)"
 
 [[bin]]
 name = "hoshikv-thermal"

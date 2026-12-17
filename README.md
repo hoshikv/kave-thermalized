@@ -1,6 +1,6 @@
 # kave-thermalized (`hoshikv-thermal`)
 
-Rust implementation of the `android.hardware.thermal.IThermal/default` AIDL HAL and embedded Xiaomi `mi_thermald` policy engine for **Redmi Turbo 3 / POCO F6 (`peridot`, SM8635)** running ColorOS.
+Rust implementation of the `android.hardware.thermal.IThermal/default` AIDL HAL and embedded Xiaomi `mi_thermald` policy engine for **Redmi Note 12 Turbo / POCO F5 (`marble`, SM7475)** running ColorOS.
 
 Replaces both `android.hardware.thermal-service.qti` and stock `/vendor/bin/mi_thermald` with a single native binary (`/vendor/bin/hoshikv-thermal`).
 
@@ -9,27 +9,28 @@ Replaces both `android.hardware.thermal-service.qti` and stock `/vendor/bin/mi_t
 ## Features
 
 - **Unified AIDL Thermal HAL + Policy Engine**: Runs `android.hardware.thermal.IThermal/default` and the `mi_thermald` policy worker pool in one process (no external `mi_thermald` daemon).
-- **Stock Xiaomi Encrypted Policy Support**: Decrypts and parses stock `/odm/etc/thermal-*.conf`, `/vendor/etc/thermal-map.conf`, and `/vendor/etc/thermald-devices.conf` (AES-128-CBC and plaintext INI).
-- **Full `mi_thermald` Worker Types**: Implements `monitor`, `ss` (stepped), `sic` (PID/stepped battery/skin), and `chrono` algorithms with multi-device arbitration (`select_higher` / `select_lower`).
+- **Stock Xiaomi Encrypted Policy Support**: Decrypts and parses stock `/odm/etc/thermal-*.conf`, `/vendor/etc/thermal-map.conf`, and `/vendor/etc/thermald-devices.conf` (AES-128-CBC with PKCS#7 or legacy NUL padding, plus plaintext INI).
+- **`mi_thermald` Worker Types**: Implements `monitor`, `ss` (stepped), and `sic` (PID) algorithms with multi-device arbitration (`select_higher` / `select_lower`).
 - **Dynamic `sconfig` Profile Switching**: Watches `/sys/class/thermal/thermal_message/sconfig` every 500 ms and hot-reloads the matching profile from `thermal-map.conf` while preserving sensor history and resetting unused cooling limits.
-- **ColorOS Power Mode Sync**: Watches ColorOS battery/performance settings directly via `mtime`-cached Android Binary XML (ABX) reads (zero subprocesses, zero Binder overhead) and syncs them to `sconfig`:
-  - **Power Saving Mode** (`low_power=1`) → `sconfig = 5` (`thermal-phone.conf`)
-  - **Balanced / Default** → `sconfig = 0` (`thermal-normal.conf`)
-  - **High Performance / GT Mode** (`high_performance_mode_on=1` or `gt_mode_state_setting=1`) → `sconfig = 50` (`thermal-per-normal.conf`)
-  - Manual `sconfig` overrides (e.g. `echo 20 > sconfig`) are preserved until the user switches modes in Settings.
+- **ColorOS Power Mode Sync**: Watches ColorOS battery/performance settings directly via `mtime`-cached Android Binary XML (ABX) reads and syncs them to `sconfig`:
+  - **Power Saving** (`low_power=1`, `POWER_SAVE_MODE_OPEN=1`, or non-zero `low_power_level_state`) → `sconfig = 8` (`thermal-phone.conf`)
+  - **GT / Pro Gamer** (`gt_mode_state_setting=1`) → `sconfig = 10` (`thermal-nolimits.conf`)
+  - **High Performance** (`high_performance_mode_on=1` or non-zero `speed_mode`) → `sconfig = 520` (`thermal-hp-mgame.conf`)
+  - **Balanced** (fallback) → `sconfig = 0` (`thermal-normal.conf`)
+  - Manual `sconfig` overrides are preserved until the user switches modes in Settings.
 - **Late-Registering Sensor Recovery**: Lazily re-probes thermal zones (`battery`, `/sys/class/power_supply/battery/temp`, etc.) and cooling devices every 5 s if they were not ready during early boot, and normalizes decidegree battery readings (`375` → `37500` m°C).
-- **Dynamic Idle 60 Hz (No OPlus VRR)**: Dedicated `idle-fps` thread polls the touchscreen `/dev/input/eventX` via `poll()` (0% CPU at rest) and switches SurfaceFlinger directly over Binder (`ISurfaceComposer` transaction `1035`, `group=0` seamless): drops to **60 Hz** after 3 s without touch, wakes to **120 Hz** in `<1 ms` on touch, and auto-releases override when screen is off/AOD, Standard 60 Hz is selected, or High Performance / GT mode is active. Configurable via `HOSHIKV_IDLE_FPS=0` or `HOSHIKV_IDLE_FPS_MS`.
-- **Stock `VIRTUAL-SENSOR0` Skin Model**: Computes virtual skin temperature using stock `peridot` weights (`cpu=-26`, `batt=301`, `chg=147`, `wifi=330`, `pa0=36`, `pa1=119`, `quiet=-2`, `weight_sum=1000`, `compensation=2015`).
+- **Optional Idle 60 Hz**: The existing `idle-fps` thread only activates when `/data/vendor/kave_cosmic/idle_fps.conf` is present; disable regardless with `HOSHIKV_IDLE_FPS=0`.
+- **Stock `VIRTUAL-SENSOR0` Skin Model**: Computes virtual skin temperature using the marble stock weights (`cpu=186`, `batt=177`, `chg=160`, `wifi=-210`, `pa0=-35`, `pa1=125`, `quiet=529`, `weight_sum=1000`, `compensation=1045`) plus `board_sensor_temp_comp`. The engine publishes the result to `thermal_message/board_sensor_temp`.
 
 ---
 
 ## Architecture
 
-One process (`/vendor/bin/hoshikv-thermal`, ~660 KB stripped) with three runtime roles:
+One process (`/vendor/bin/hoshikv-thermal`) with three runtime roles:
 
-1. **Main loop (`hoshikv-thermal`)** — Runs every 1000 ms, reads thermal zones + cooling device states (read-only), updates `SharedState`, and dispatches AIDL `IThermalChangedCallback` notifications when throttling severity changes.
+1. **Main loop (`hoshikv-thermal`)** — Runs every 1000 ms, reads thermal zones + cooling device states, updates `SharedState`, and dispatches AIDL `IThermalChangedCallback` notifications when throttling severity changes.
 2. **Binder pool (`binder-pool`)** — Registers and serves `android.hardware.thermal.IThermal/default` via `rsbinder`.
-3. **Policy engine (`mi-thermald`)** — Loads the active vendor INI policy, spawns algorithm worker threads, initializes `sconfig` from `-1` to the current ColorOS mode (`0`/`5`/`50`), and polls `sconfig` + ColorOS settings every 500 ms.
+3. **Policy engine (`mi-thermald`)** — Loads the active vendor INI policy, spawns algorithm worker threads, initializes `sconfig` from the current ColorOS mode, polls `sconfig` + ColorOS settings every 500 ms, and publishes `board_sensor_temp`.
 
 Logs go to stdout and `/dev/kmsg` with the `hoshikv-thermal:` prefix.
 
@@ -41,26 +42,31 @@ Logs go to stdout and `/dev/kmsg` with the `hoshikv-thermal:` prefix.
 
 | Type | Names | Kernel Zones / Source |
 |---|---|---|
-| `CPU` | `CPU0`–`CPU7` | `cpu-0-0-0`, `cpu-0-1-0`, `cpu-0-2-0`, `cpu-1-0-0`, `cpu-1-1-0`, `cpu-1-2-0`, `cpu-1-3-0`, `cpu-2-0-0` |
-| `GPU` | `GPU0`–`GPU3` | `gpuss-0`–`gpuss-3` |
-| `NPU` | `nsp0`–`nsp3` | `nsphvx-0`, `nsphvx-1`, `nsphmx-0`, `nsphmx-1` |
-| `BATTERY` | `battery` | `/sys/class/power_supply/battery/temp` (fallback: `battery` thermal zone) |
-| `SKIN` | `skin`, `shell_skin` | Weighted `VIRTUAL-SENSOR0` model (fallback: `quiet_therm`) |
-| `BCL` | `socd`, `vbat` | `socd`, `pm8550_vbat` / `vbat` |
+| `CPU` | `CPU0`–`CPU7` | `cpu-0-0`–`cpu-0-3`, `cpu-1-0`, `cpu-1-2`, `cpu-1-4`, `cpu-1-6` |
+| `GPU` | `GPU0`–`GPU1` | `gpuss-0`, `gpuss-1` |
+| `NPU` | `nsp0`–`nsp2` | `nspss-0`, `nspss-1`, `nspss-2` |
+| `BCL_CURRENT` | `ibat` | `pm8350b-ibat-lvl0` |
+| `SKIN` | `skin` | Weighted `VIRTUAL-SENSOR0` model |
+| `BATTERY` | `battery` | `/sys/class/power_supply/battery/temp` (fallback: `battery` zone) |
+| `BCL_VOLTAGE` | `vbat` | `vbat` |
+| `BCL_PERCENTAGE` | `socd` | `socd` |
 
-### Hot Throttling Thresholds (°C)
+### Configured Throttling Thresholds
 
-| Group | LIGHT | MODERATE | SEVERE | CRITICAL | EMERGENCY | SHUTDOWN |
-|---|---:|---:|---:|---:|---:|---:|
-| CPU | 70 | 80 | 90 | 98 | 105 | 115 |
-| GPU | 60 | 70 | 80 | 90 | 100 | 110 |
-| NPU | 65 | 75 | 85 | 95 | 105 | 115 |
-| Battery | 43 | 45 | 48 | 50 | 52 | 55 |
-| Skin | 46 | 50 | 54 | 58 | 62 | 66 |
+Only severities present in the marble stock config are populated; unspecified slots are reported as `NaN`.
+
+| Sensor | Hot (°C) | Cold (°C) |
+|---|---|---|
+| CPU0–CPU7, GPU0–GPU1, nsp0–nsp2 | SEVERE `95`, SHUTDOWN `115` | — |
+| `skin` | SEVERE `55`, SHUTDOWN `95` | — |
+| `battery` | SEVERE `80`, SHUTDOWN `90` | — |
+| `ibat` | SEVERE `6.0`, SHUTDOWN `7.5` | — |
+| `socd` | SEVERE `90`, SHUTDOWN `99` | — |
+| `vbat` | — | SEVERE `3.2`, SHUTDOWN `3.0` |
 
 ### Exposed Cooling Devices
 
-`cpufreq-cpu0`, `cpufreq-cpu3`, `cpufreq-cpu7`, `gpu`, `battery`.
+`thermal-cpufreq-0`, `thermal-cpufreq-1`, `thermal-cpufreq-2`, `thermal-devfreq-0`, `cdsp_hw`, `cdsp`, `battery`.
 
 ---
 
@@ -74,28 +80,15 @@ Logs go to stdout and `/dev/kmsg` with the `hoshikv-thermal:` prefix.
 4. `/data/vendor/thermal/thermal-global-mode` mapped through `thermal-map.conf`.
 5. Fallback: `thermal-normal.conf` (searched in `/data/vendor/thermal/config/`, `MI_THERMALD_CONFIG_DIR`, `/odm/etc/`, `/vendor/etc/`).
 
-### `peridot` `sconfig` Profile Map
+Profile IDs are resolved directly from the stock marble `thermal-map.conf`. Key modes used by ColorOS sync:
 
-Writing a scene ID to `/sys/class/thermal/thermal_message/sconfig` switches both `hoshikv-thermal`'s active policy and notifies `qti_battery_charger` (ADSP charger thermal scene):
-
-| `sconfig` | Profile | Use Case |
-|---:|---|---|
-| `0` | `thermal-normal.conf` | Balanced / daily default |
-| `5` | `thermal-phone.conf` | Power Saving (strictest thermal/power limits) |
-| `7` | `thermal-class0.conf` | Light usage / social |
-| `10` | `thermal-navigation.conf` | Maps / GPS |
-| `11` | `thermal-video.conf` | Video playback |
-| `14` | `thermal-videochat.conf` | Video call |
-| `15` | `thermal-camera.conf` | Camera |
-| `16` / `17` | `thermal-4k.conf` | 4K recording |
-| `18` | `thermal-tgame.conf` | Light/medium gaming |
-| `19` | `thermal-mgame.conf` | Heavy gaming |
-| `20` | `thermal-yuanshen.conf` | Sustained heavy gaming (Genshin) |
-| `26` | `thermal-highfps.conf` | High FPS gaming |
-| `50` | `thermal-per-normal.conf` | ColorOS High Performance / GT mode |
-| `500` | `thermal-hp-normal.conf` | High Performance normal |
-| `501` | `thermal-hp-mgame.conf` | High Performance heavy gaming |
-| `6` | `thermal-nolimits.conf` | Benchmark / no thermal limits |
+| `sconfig` | Profile |
+|---:|---|
+| `0` | `thermal-normal.conf` |
+| `8` | `thermal-phone.conf` |
+| `10` | `thermal-nolimits.conf` |
+| `500` | `thermal-hp-normal.conf` |
+| `520` | `thermal-hp-mgame.conf` |
 
 ### Environment Overrides (Testing / Debugging)
 
@@ -122,11 +115,11 @@ Writing a scene ID to `/sys/class/thermal/thermal_message/sconfig` switches both
 ├── src/
 │   ├── main.rs                     # Process entry, binder thread, 1s HAL tick
 │   ├── hal.rs                      # IThermal AIDL service, thresholds, callbacks
-│   ├── idle_fps.rs                 # Touch-driven 120 Hz <-> 60 Hz idle dropper via SurfaceFlinger Binder
+│   ├── idle_fps.rs                 # Optional touch-driven idle FPS control
 │   ├── sensors.rs                  # HAL sensor probing, lazy re-probe, VIRTUAL-SENSOR0
 │   ├── sysfs.rs                    # Cached sysfs & cooling-device helpers
 │   ├── mi_thermald.rs              # Policy loader, sconfig watcher, ColorOS ABX mode sync
-│   ├── algos.rs                    # monitor / ss / sic / chrono policy workers
+│   ├── algos.rs                    # monitor / ss / sic policy workers
 │   ├── config.rs                   # INI, device, thermal-map, and region-map parsers
 │   ├── crypto.rs                   # AES-128-CBC decryptor for vendor thermal configs
 │   ├── devices.rs                  # Multi-algo cooling-device arbitration & sysfs writes
@@ -143,7 +136,7 @@ Writing a scene ID to `/sys/class/thermal/thermal_message/sconfig` switches both
 `.cargo/config.toml` defaults to `aarch64-linux-android` using `/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang`.
 
 ```bash
-# Host unit tests (19 tests)
+# Host unit tests (26 tests)
 cargo test --target x86_64-unknown-linux-gnu
 
 # Android release binary -> target/aarch64-linux-android/release/hoshikv-thermal
