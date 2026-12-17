@@ -16,6 +16,10 @@
 
 package android.hardware.thermal;
 
+/**
+ * Device temperature types
+ * @hide
+ */
 @VintfStability
 @Backing(type="int")
 enum TemperatureType {
@@ -26,14 +30,24 @@ enum TemperatureType {
     SKIN = 3,
     USB_PORT = 4,
     POWER_AMPLIFIER = 5,
-
+    /**
+     * Battery Current Limit - virtual sensors
+     */
     BCL_VOLTAGE = 6,
     BCL_CURRENT = 7,
     BCL_PERCENTAGE = 8,
-
+    /**
+     * Neural Processing Unit
+     */
     NPU = 9,
     TPU = 10,
     DISPLAY = 11,
     MODEM = 12,
     SOC = 13,
+    WIFI = 14,
+    CAMERA = 15,
+    FLASHLIGHT = 16,
+    SPEAKER = 17,
+    AMBIENT = 18,
+    POGO = 19,
 }

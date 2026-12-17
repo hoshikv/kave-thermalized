@@ -16,6 +16,10 @@
 
 package android.hardware.thermal;
 
+/**
+ * Device cooling device types
+ * @hide
+ */
 @VintfStability
 @Backing(type="int")
 enum CoolingType {
@@ -30,4 +34,8 @@ enum CoolingType {
     POWER_AMPLIFIER,
     DISPLAY,
     SPEAKER,
+    WIFI,
+    CAMERA,
+    FLASHLIGHT,
+    USB_PORT,
 }

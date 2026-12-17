@@ -7,6 +7,7 @@ pub mod aidl_bindings {
 
 use aidl_bindings::android::hardware::thermal::CoolingDevice::CoolingDevice;
 use aidl_bindings::android::hardware::thermal::CoolingType::CoolingType;
+use aidl_bindings::android::hardware::thermal::ICoolingDeviceChangedCallback::ICoolingDeviceChangedCallback;
 use aidl_bindings::android::hardware::thermal::IThermal::IThermal;
 use aidl_bindings::android::hardware::thermal::IThermalChangedCallback::IThermalChangedCallback;
 use aidl_bindings::android::hardware::thermal::Temperature::Temperature;
@@ -21,6 +22,11 @@ struct CallbackEntry {
     filter: Option<i32>,
 }
 
+struct CoolingCallbackEntry {
+    cb: Strong<dyn ICoolingDeviceChangedCallback>,
+    filter: CoolingType,
+}
+
 type Strong<T> = rsbinder::Strong<T>;
 
 #[derive(Default)]
@@ -28,11 +34,17 @@ pub(crate) struct CallbackRegistry {
     entries: Mutex<Vec<CallbackEntry>>,
 }
 
+#[derive(Default)]
+struct CoolingCallbackRegistry {
+    entries: Mutex<Vec<CoolingCallbackEntry>>,
+}
+
 pub struct SharedState {
     pub temperatures: RwLock<Vec<Temperature>>,
     pub thresholds: Vec<TemperatureThreshold>,
     pub cooling_devices: RwLock<Vec<CoolingDevice>>,
     pub(crate) callbacks: CallbackRegistry,
+    cooling_callbacks: CoolingCallbackRegistry,
 }
 
 impl SharedState {
@@ -42,6 +54,9 @@ impl SharedState {
             thresholds: build_thresholds(),
             cooling_devices: RwLock::new(build_cooling_devices()),
             callbacks: CallbackRegistry {
+                entries: Mutex::new(Vec::new()),
+            },
+            cooling_callbacks: CoolingCallbackRegistry {
                 entries: Mutex::new(Vec::new()),
             },
         })
@@ -72,6 +87,16 @@ fn ttype_to_int(t: &TemperatureType) -> i32 {
         TemperatureType::BCL_CURRENT => 7,
         TemperatureType::BCL_PERCENTAGE => 8,
         TemperatureType::NPU => 9,
+        TemperatureType::TPU => 10,
+        TemperatureType::DISPLAY => 11,
+        TemperatureType::MODEM => 12,
+        TemperatureType::SOC => 13,
+        TemperatureType::WIFI => 14,
+        TemperatureType::CAMERA => 15,
+        TemperatureType::FLASHLIGHT => 16,
+        TemperatureType::SPEAKER => 17,
+        TemperatureType::AMBIENT => 18,
+        TemperatureType::POGO => 19,
         _ => -1,
     }
 }
@@ -415,16 +440,43 @@ fn build_cooling_devices() -> Vec<CoolingDevice> {
         name: name.to_string(),
         r#type: ty,
         value: 0,
+        powerLimitMw: 0,
+        powerMw: 0,
+        timeWindowMs: 0,
     })
     .collect()
 }
 pub fn refresh_cooling_devices(shared: &Arc<SharedState>, states: &[(&str, i64)]) {
-    let mut list = shared.cooling_devices.write().unwrap();
-    for (name, val) in states {
-        if let Some(c) = list.iter_mut().find(|c| c.name == *name) {
-            c.value = *val;
+    let mut changed = Vec::new();
+    {
+        let mut list = shared.cooling_devices.write().unwrap();
+        for (device, (_, value)) in list.iter_mut().zip(states) {
+            if device.value != *value {
+                device.value = *value;
+                changed.push(CoolingDevice {
+                    r#type: device.r#type,
+                    name: device.name.clone(),
+                    value: *value,
+                    powerLimitMw: device.powerLimitMw,
+                    powerMw: device.powerMw,
+                    timeWindowMs: device.timeWindowMs,
+                });
+            }
         }
     }
+    if changed.is_empty() {
+        return;
+    }
+    let mut entries = shared.cooling_callbacks.entries.lock().unwrap();
+    entries.retain_mut(|entry| {
+        for device in &changed {
+            if entry.filter == device.r#type && entry.cb.notifyCoolingDeviceChanged(device).is_err()
+            {
+                return false;
+            }
+        }
+        true
+    });
 }
 
 pub struct ThermalServiceImpl {
@@ -445,6 +497,9 @@ impl IThermal for ThermalServiceImpl {
                 r#type: c.r#type,
                 name: c.name.clone(),
                 value: c.value,
+                powerLimitMw: c.powerLimitMw,
+                powerMw: c.powerMw,
+                timeWindowMs: c.timeWindowMs,
             })
             .collect())
     }
@@ -464,6 +519,9 @@ impl IThermal for ThermalServiceImpl {
                 r#type: c.r#type,
                 name: c.name.clone(),
                 value: c.value,
+                powerLimitMw: c.powerLimitMw,
+                powerMw: c.powerMw,
+                timeWindowMs: c.timeWindowMs,
             })
             .collect())
     }
@@ -573,6 +631,41 @@ impl IThermal for ThermalServiceImpl {
         let mut entries = self.shared.callbacks.entries.lock().unwrap();
         entries.retain(|e| e.cb.as_binder() != arg_callback.as_binder());
         Ok(())
+    }
+
+    fn registerCoolingDeviceChangedCallbackWithType(
+        &self,
+        arg_callback: &Strong<dyn ICoolingDeviceChangedCallback>,
+        arg_type: CoolingType,
+    ) -> rsbinder::BinderResult<()> {
+        let mut entries = self.shared.cooling_callbacks.entries.lock().unwrap();
+        if entries
+            .iter()
+            .any(|e| e.cb.as_binder() == arg_callback.as_binder())
+        {
+            return Err(rsbinder::StatusCode::BadValue.into());
+        }
+        entries.push(CoolingCallbackEntry {
+            cb: arg_callback.clone(),
+            filter: arg_type,
+        });
+        Ok(())
+    }
+
+    fn unregisterCoolingDeviceChangedCallback(
+        &self,
+        arg_callback: &Strong<dyn ICoolingDeviceChangedCallback>,
+    ) -> rsbinder::BinderResult<()> {
+        let mut entries = self.shared.cooling_callbacks.entries.lock().unwrap();
+        entries.retain(|e| e.cb.as_binder() != arg_callback.as_binder());
+        Ok(())
+    }
+
+    fn forecastSkinTemperature(&self, forecast_seconds: i32) -> rsbinder::BinderResult<f32> {
+        if forecast_seconds < 0 {
+            return Err(rsbinder::StatusCode::BadValue.into());
+        }
+        Ok(f32::NAN)
     }
 }
 
