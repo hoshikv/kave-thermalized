@@ -9,8 +9,18 @@ use crate::thermal_sensors::resolve;
 type CachedFile = Arc<Mutex<Option<File>>>;
 type SysfsCache = HashMap<PathBuf, CachedFile>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Generic,
+    CpuFreq,
+    CpuHotplug,
+    VirtualPolling,
+    BoostLimit,
+}
+
 #[derive(Debug)]
 pub struct Device {
+    pub kind: DeviceKind,
     pub path: Option<PathBuf>,
     pub levels: Arc<[i64]>,
     pub def_target: i64,
@@ -42,6 +52,11 @@ impl DeviceStore {
                 Vec::new()
             };
             let device = Device {
+                kind: if is_cpu_name(&config.name) {
+                    DeviceKind::CpuFreq
+                } else {
+                    DeviceKind::Generic
+                },
                 path,
                 levels: Arc::from(levels),
                 def_target: config.def_target,
@@ -66,40 +81,64 @@ impl DeviceStore {
         if self.devices.contains_key(name) {
             return;
         }
-        let cooling = scan_cooling_devices(root);
-        let config = DeviceConfig {
-            name: name.to_owned(),
-            cooling_name: Some(name.to_owned()),
-            path: None,
-            def_target: 0,
-            select_higher: true,
-        };
-        let (path, write_name) = resolve_device(root, &config, &cooling);
-        let cpu = is_cpu_name(name);
-        let levels: Arc<[i64]> = Arc::from(if cpu {
-            read_cpu_levels(root, name)
-        } else {
-            Vec::new()
-        });
-        let def_target = if cpu {
-            let current = read_i64_path(
-                &root
-                    .join("sys/devices/system/cpu")
-                    .join(name)
-                    .join("cpufreq/scaling_max_freq"),
+        let (kind, path, write_name, levels, def_target, select_higher) = if is_cpu_name(name) {
+            let cooling = HashMap::new();
+            let config = DeviceConfig {
+                name: name.to_owned(),
+                cooling_name: None,
+                path: None,
+                def_target: 0,
+                select_higher: false,
+            };
+            let (path, write_name) = resolve_device(root, &config, &cooling);
+            (
+                DeviceKind::CpuFreq,
+                path,
+                write_name,
+                read_cpu_levels(root, name),
+                9_999_999,
+                false,
             )
-            .unwrap_or(0);
-            current.max(levels.first().copied().unwrap_or(0))
+        } else if is_hotplug_name(name) {
+            let cpu = name.strip_prefix("hotplug_").unwrap_or(name);
+            let path = root.join("sys/devices/system/cpu").join(cpu).join("online");
+            (
+                DeviceKind::CpuHotplug,
+                Some(path),
+                None,
+                Vec::new(),
+                0,
+                true,
+            )
         } else if name.starts_with("VIRTUAL-SENSOR") {
-            1000
+            (
+                DeviceKind::VirtualPolling,
+                None,
+                None,
+                Vec::new(),
+                1000,
+                false,
+            )
+        } else if name == "boost_limit" {
+            (DeviceKind::BoostLimit, None, None, Vec::new(), 0, true)
         } else {
-            0
+            let cooling = scan_cooling_devices(root);
+            let config = DeviceConfig {
+                name: name.to_owned(),
+                cooling_name: Some(name.to_owned()),
+                path: None,
+                def_target: 0,
+                select_higher: true,
+            };
+            let (path, write_name) = resolve_device(root, &config, &cooling);
+            (DeviceKind::Generic, path, write_name, Vec::new(), 0, true)
         };
         let device = Device {
+            kind,
             path,
-            levels,
+            levels: Arc::from(levels),
             def_target,
-            select_higher: !cpu,
+            select_higher,
             limit: None,
             last: None,
             last_applied: None,
@@ -108,6 +147,23 @@ impl DeviceStore {
         };
         self.devices
             .insert(name.to_owned(), Arc::new(Mutex::new(device)));
+    }
+
+    pub fn reset_cpu_limits(&self, dry_run: bool) {
+        for (name, device) in &self.devices {
+            let Ok(mut device) = device.lock() else {
+                continue;
+            };
+            if device.kind != DeviceKind::CpuFreq {
+                continue;
+            }
+            let applied = self.apply_battery_scale(name, device.def_target);
+            if !dry_run {
+                let _ = write_device(&device, applied);
+            }
+            device.last = Some(device.def_target);
+            device.last_applied = Some(applied);
+        }
     }
 
     pub fn reset_unused_from(
@@ -131,14 +187,7 @@ impl DeviceStore {
                 continue;
             }
             if !dry_run {
-                if let Some(path) = &old_device.path {
-                    let payload = if let Some(write_name) = &old_device.write_name {
-                        format!("{write_name} {applied}")
-                    } else {
-                        format!("{applied}")
-                    };
-                    let _ = fs::write(path, payload);
-                }
+                let _ = write_device(&old_device, applied);
             }
         }
     }
@@ -210,39 +259,8 @@ impl DeviceStore {
                 chosen = chosen.max(limit);
             }
         }
-        let effective = if dry_run {
-            chosen
-        } else {
-            apply_b88dc9a_cpu_ceiling(name, chosen)
-        };
+        let effective = chosen;
         let applied = self.apply_battery_scale(name, effective);
-        // Respect Kave Cosmic Charging Control Speed override while battery temp < 45.0C
-        // (prevents both WiredTherma and SIC from fighting 18W/33W/MAX; safety guard resumes at >=45C).
-        let is_charging_device = name == "battery"
-            || name.contains("sic")
-            || device.path.as_deref().is_some_and(|p| {
-                let s = p.to_string_lossy();
-                s.contains("constant_charge_current") || s.contains("charge_control_limit")
-            });
-        if !dry_run && is_charging_device && cosmic_charging_override_active() {
-            // If we previously wrote a safety throttle to this charging device and the
-            // battery has since cooled back below the safety ceiling, release our stale
-            // limit so charging wattage can ramp back up instead of staying stuck.
-            if device.last.is_some() && device.last != Some(device.def_target) {
-                let reset_applied = self.apply_battery_scale(name, device.def_target);
-                if let Some(path) = &device.path {
-                    let payload = if let Some(write_name) = &device.write_name {
-                        format!("{write_name} {reset_applied}")
-                    } else {
-                        format!("{reset_applied}")
-                    };
-                    let _ = fs::write(path, payload);
-                }
-                device.last = None;
-                device.last_applied = None;
-            }
-            return Ok(0);
-        }
         if device.last == Some(effective) && device.last_applied == Some(applied) {
             return Ok(applied);
         }
@@ -253,12 +271,7 @@ impl DeviceStore {
         ));
         if !dry_run {
             if let Some(path) = &device.path {
-                let payload = if let Some(write_name) = &device.write_name {
-                    format!("{write_name} {applied}")
-                } else {
-                    format!("{applied}")
-                };
-                if let Err(error) = fs::write(path, payload) {
+                if let Err(error) = write_device(&device, applied) {
                     #[cfg(feature = "debug-log")]
                     debug_log(&format!("{name}: write {} failed: {error}", path.display()));
                     return Err(format!("{}: {error}", path.display()));
@@ -382,11 +395,6 @@ fn resolve_device(
     (cooling.get(&config.name).cloned(), None)
 }
 
-fn read_i64_path(path: &Path) -> Option<i64> {
-    let mut file = File::open(path).ok()?;
-    crate::sysfs::read_i64_file(&mut file)
-}
-
 fn read_cpu_levels(root: &Path, name: &str) -> Vec<i64> {
     let base = root
         .join("sys/devices/system/cpu")
@@ -406,66 +414,39 @@ fn read_cpu_levels(root: &Path, name: &str) -> Vec<i64> {
     levels
 }
 
-const COSMIC_CHARGING_OVERRIDE: &str = "/data/vendor/kave_cosmic/charging_override";
-const BATTERY_TEMP_PATH: &str = "/sys/class/power_supply/battery/temp";
-const SCONFIG_PATH: &str = "/sys/class/thermal/thermal_message/sconfig";
-const BATTERY_SAFETY_TEMP_DECIC: i32 = 445; // 44.5 C safety ceiling
-const BALANCED_SMOOTH_TEMP_DECIC: i32 = 425; // 42.5 C real battery ceiling for b88dc9a 2.57/2.67 GHz max cap
-const CPU3_B88DC9A_MAX_KHZ: i64 = 2_572_800; // Exact b88dc9a step 0 (2.57 GHz Gold max, idles at 633 MHz)
-const CPU7_B88DC9A_MAX_KHZ: i64 = 2_668_800; // Exact b88dc9a step 0 (2.67 GHz Prime max, idles at 633 MHz)
-
-fn read_battery_temp_decic() -> Option<i32> {
-    fs::read_to_string(BATTERY_TEMP_PATH)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-}
-
-fn read_sconfig() -> i32 {
-    fs::read_to_string(SCONFIG_PATH)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(0)
-}
-
-/// Preserves exact b88dc9a CPU max ceiling (cpu3=2.57 GHz, cpu7=2.67 GHz) below 42.5C battery
-/// so perf2-hal's 200ms touch boost hits 120fps cleanly while CPU_MIN stays 633 MHz & GPU stays
-/// at cdev=3 (900 MHz, never 1100 MHz OC), keeping the device cool (~36C) and 0.00% ring-jank.
-fn apply_b88dc9a_cpu_ceiling(name: &str, freq_khz: i64) -> i64 {
-    if freq_khz <= 0 {
-        return freq_khz;
-    }
-    let ceiling = match name {
-        "cpu3" => CPU3_B88DC9A_MAX_KHZ,
-        "cpu7" => CPU7_B88DC9A_MAX_KHZ,
-        _ => return freq_khz, // Leave gpu (cdev=3 -> 900MHz), battery, etc. 100% native!
+fn write_device(device: &Device, applied: i64) -> Result<(), std::io::Error> {
+    let Some(path) = &device.path else {
+        return Ok(());
     };
-    if freq_khz >= ceiling {
-        return freq_khz;
-    }
-    let sconfig = read_sconfig();
-    if sconfig == 5 {
-        return freq_khz; // Respect Battery Saver throttling
-    }
-    let limit_decic = match sconfig {
-        0 | -1 => BALANCED_SMOOTH_TEMP_DECIC,
-        501 => 460,
-        _ => BATTERY_SAFETY_TEMP_DECIC,
+    let hardware_value = if device.kind == DeviceKind::CpuHotplug {
+        if applied != 0 {
+            0
+        } else {
+            1
+        }
+    } else {
+        applied
     };
-    match read_battery_temp_decic() {
-        Some(t) if t < limit_decic => ceiling,
-        _ => freq_khz,
-    }
+    let payload = if let Some(write_name) = &device.write_name {
+        format!("{write_name} {hardware_value}")
+    } else {
+        format!("{hardware_value}")
+    };
+    fs::write(path, payload)
 }
 
-fn cosmic_charging_override_active() -> bool {
-    let enabled = fs::read_to_string(COSMIC_CHARGING_OVERRIDE)
-        .ok()
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
-    if !enabled {
+pub fn is_hotplug_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("hotplug_cpu") else {
         return false;
-    }
-    read_battery_temp_decic().unwrap_or(0) < BATTERY_SAFETY_TEMP_DECIC
+    };
+    !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit())
+}
+
+pub fn is_auto_device(name: &str) -> bool {
+    is_cpu_name(name)
+        || is_hotplug_name(name)
+        || name.starts_with("VIRTUAL-SENSOR")
+        || name == "boost_limit"
 }
 
 pub fn is_cpu_name(name: &str) -> bool {
@@ -617,6 +598,50 @@ mod tests {
         assert_eq!(store.last("x"), Some(42));
         assert_eq!(store.set_target("x", 7, false).unwrap(), 7);
         assert_eq!(fs::read_to_string(&path).unwrap(), "7");
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn auto_devices_match_marble_semantics() {
+        let root =
+            std::env::temp_dir().join(format!("mi_thermald_marble_auto_{}", std::process::id()));
+        let limits = root.join("sys/class/thermal/thermal_message/cpu_limits");
+        let online = root.join("sys/devices/system/cpu/cpu2/online");
+        fs::create_dir_all(limits.parent().unwrap()).unwrap();
+        fs::create_dir_all(online.parent().unwrap()).unwrap();
+        fs::write(&limits, "").unwrap();
+        fs::write(&online, "1").unwrap();
+
+        let mut store = DeviceStore::new(&root, &[]);
+        store.ensure(&root, "cpu0");
+        store.ensure(&root, "hotplug_cpu2");
+        store.ensure(&root, "VIRTUAL-SENSOR0");
+        store.ensure(&root, "boost_limit");
+        assert_eq!(store.set_target("cpu0", 1440000, false).unwrap(), 1440000);
+        assert_eq!(fs::read_to_string(&limits).unwrap(), "cpu0 1440000");
+        store.reset_cpu_limits(false);
+        assert_eq!(fs::read_to_string(&limits).unwrap(), "cpu0 9999999");
+        assert_eq!(store.last("cpu0"), Some(9_999_999));
+
+        assert_eq!(store.set_target("hotplug_cpu2", 1, false).unwrap(), 1);
+        assert_eq!(fs::read_to_string(&online).unwrap(), "0");
+        assert_eq!(store.set_target("hotplug_cpu2", 0, false).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&online).unwrap(), "1");
+        assert_eq!(store.set_target("hotplug_cpu2", 1, false).unwrap(), 1);
+
+        assert_eq!(
+            store.set_target("VIRTUAL-SENSOR0", 5000, false).unwrap(),
+            1000
+        );
+        assert_eq!(store.set_target("boost_limit", 1, false).unwrap(), 1);
+
+        let fresh = DeviceStore::new(&root, &[]);
+        fresh.reset_unused_from(&store, &HashSet::new(), false);
+        assert_eq!(fs::read_to_string(&online).unwrap(), "1");
+        assert!(is_auto_device("cpu7"));
+        assert!(is_auto_device("hotplug_cpu6"));
+        assert!(is_auto_device("VIRTUAL-SENSOR0"));
+        assert!(is_auto_device("boost_limit"));
+        assert!(!is_auto_device("gpu"));
         let _ = fs::remove_dir_all(&root);
     }
 }
