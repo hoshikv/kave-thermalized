@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::config::{Section, ThermalConfig};
 use crate::devices::DeviceStore;
@@ -117,19 +117,56 @@ impl AlgoState {
 
 pub struct WorkerGroup {
     stop: Arc<AtomicBool>,
-    handles: Vec<JoinHandle<()>>,
-    threads: Vec<Thread>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl WorkerGroup {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for thread in &self.threads {
-            thread.unpark();
-        }
-        for handle in self.handles.drain(..) {
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
+    }
+}
+
+struct ScheduledAlgo {
+    algo: Algo,
+    id: u32,
+    state: AlgoState,
+    interval: Duration,
+    next_due: Instant,
+}
+
+fn evaluate_and_report(
+    schedule: &mut ScheduledAlgo,
+    sensors: &SensorStore,
+    devices: &DeviceStore,
+    dry_run: bool,
+    verbose: bool,
+) {
+    match evaluate(
+        &schedule.algo,
+        &mut schedule.state,
+        sensors,
+        devices,
+        dry_run,
+        schedule.id,
+        verbose,
+    ) {
+        Ok(result) => {
+            if verbose {
+                println!(
+                    "{} sensor={} temp={} level={} writes={:?}",
+                    schedule.algo.name,
+                    schedule.algo.sensor,
+                    result.temp,
+                    result.level,
+                    result.writes
+                );
+            }
+        }
+        Err(error) => eprintln!("{}: {error}", schedule.algo.name),
     }
 }
 
@@ -164,8 +201,7 @@ pub fn start(
     verbose: bool,
 ) -> WorkerGroup {
     let stop = Arc::new(AtomicBool::new(false));
-    let mut handles = Vec::new();
-    let mut threads = Vec::new();
+    let mut schedules = Vec::with_capacity(algos.len());
     for (algo_id, algo) in algos.into_iter().enumerate() {
         if algo.disable {
             continue;
@@ -177,49 +213,64 @@ pub fn start(
             );
             continue;
         }
-        let sensors = Arc::clone(&sensors);
-        let devices = Arc::clone(&devices);
-        let stop = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let algo_id = algo_id as u32;
-            let polling = algo.polling_ms.max(100);
-            let phase = (algo_id as u64)
-                .saturating_mul(97)
-                .checked_rem(polling)
-                .unwrap_or(0);
-            let mut state = AlgoState::new(algo.count(), algo.devices.len());
-            let mut first = true;
-            while !stop.load(Ordering::Relaxed) {
-                match evaluate(
-                    &algo, &mut state, &sensors, &devices, dry_run, algo_id, verbose,
-                ) {
-                    Ok(result) => {
-                        if verbose {
-                            println!(
-                                "{} sensor={} temp={} level={} writes={:?}",
-                                algo.name, algo.sensor, result.temp, result.level, result.writes
-                            );
+        let count = algo.count();
+        let device_count = algo.devices.len();
+        let interval = Duration::from_millis(algo.polling_ms.max(100));
+        schedules.push(ScheduledAlgo {
+            algo,
+            id: algo_id as u32,
+            state: AlgoState::new(count, device_count),
+            interval,
+            next_due: Instant::now(),
+        });
+    }
+    if schedules.is_empty() {
+        return WorkerGroup { stop, handle: None };
+    }
+
+    let worker_stop = Arc::clone(&stop);
+    let handle = thread::Builder::new()
+        .name("mi-thermald-worker".into())
+        .spawn(move || {
+            let started = Instant::now();
+            for schedule in &mut schedules {
+                evaluate_and_report(schedule, &sensors, &devices, dry_run, verbose);
+                schedule.next_due = started + schedule.interval;
+            }
+            while !worker_stop.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                let mut earliest: Option<Instant> = None;
+                for schedule in &mut schedules {
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if schedule.next_due <= now {
+                        evaluate_and_report(schedule, &sensors, &devices, dry_run, verbose);
+                        schedule.next_due += schedule.interval;
+                        let after = Instant::now();
+                        while schedule.next_due <= after {
+                            schedule.next_due += schedule.interval;
                         }
                     }
-                    Err(error) => eprintln!("{}: {error}", algo.name),
+                    earliest = Some(match earliest {
+                        Some(earliest) if earliest <= schedule.next_due => earliest,
+                        _ => schedule.next_due,
+                    });
                 }
-                let delay = if first {
-                    first = false;
-                    polling.saturating_add(phase)
-                } else {
-                    polling
+                if worker_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(due) = earliest else {
+                    break;
                 };
-                thread::park_timeout(Duration::from_millis(delay));
+                let wait = due.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    thread::park_timeout(wait);
+                }
             }
-        });
-        threads.push(handle.thread().clone());
-        handles.push(handle);
-    }
-    WorkerGroup {
-        stop,
-        handles,
-        threads,
-    }
+        })
+        .ok();
+    WorkerGroup { stop, handle }
 }
 
 fn evaluate(

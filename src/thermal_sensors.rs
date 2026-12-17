@@ -13,9 +13,11 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 pub enum SensorDef {
     Generic {
         path: PathBuf,
+        file: Arc<Mutex<Option<File>>>,
     },
     Simulated {
         path: PathBuf,
+        file: Arc<Mutex<Option<File>>>,
     },
     Virtual {
         members: Vec<(String, i64)>,
@@ -39,15 +41,13 @@ struct VirtualCache {
     at: Instant,
 }
 
-type SensorFiles = Arc<RwLock<HashMap<String, Arc<Mutex<Option<File>>>>>>;
-
 #[derive(Clone, Debug)]
 pub struct SensorStore {
     root: PathBuf,
-    defs: Arc<RwLock<HashMap<String, SensorDef>>>,
-    files: SensorFiles,
+    defs: Arc<RwLock<HashMap<String, Arc<SensorDef>>>>,
     last_rescan: Arc<Mutex<Option<Instant>>>,
     board_comp: Arc<Mutex<Option<File>>>,
+    board_comp_path: PathBuf,
     history: Arc<Mutex<HashMap<String, SensorHistory>>>,
     virtual_lock: Arc<Mutex<()>>,
     virtual_cache: Arc<Mutex<HashMap<String, VirtualCache>>>,
@@ -77,6 +77,7 @@ impl SensorStore {
                         section.name.clone(),
                         SensorDef::Simulated {
                             path: resolve(root, Path::new(path)),
+                            file: Arc::new(Mutex::new(None)),
                         },
                     );
                 }
@@ -104,22 +105,18 @@ impl SensorStore {
             }
         }
 
-        let files = defs
-            .iter()
-            .filter_map(|(name, def)| match def {
-                SensorDef::Generic { .. } | SensorDef::Simulated { .. } => {
-                    Some((name.clone(), Arc::new(Mutex::new(None))))
-                }
-                SensorDef::Virtual { .. } => None,
-            })
+        let defs = defs
+            .into_iter()
+            .map(|(name, def)| (name, Arc::new(def)))
             .collect();
+        let board_comp_path = root.join("sys/class/thermal/thermal_message/board_sensor_temp_comp");
 
         Ok(Self {
             root: root.to_path_buf(),
             defs: Arc::new(RwLock::new(defs)),
-            files: Arc::new(RwLock::new(files)),
             last_rescan: Arc::new(Mutex::new(None)),
             board_comp: Arc::new(Mutex::new(None)),
+            board_comp_path,
             history: Arc::new(Mutex::new(HashMap::new())),
             virtual_lock: Arc::new(Mutex::new(())),
             virtual_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -145,16 +142,8 @@ impl SensorStore {
         let Ok(mut defs) = self.defs.write() else {
             return;
         };
-        let Ok(mut files) = self.files.write() else {
-            return;
-        };
         for (name, def) in scanned {
-            if !defs.contains_key(&name) {
-                defs.insert(name.clone(), def);
-                files
-                    .entry(name)
-                    .or_insert_with(|| Arc::new(Mutex::new(None)));
-            }
+            defs.entry(name).or_insert_with(|| Arc::new(def));
         }
     }
 
@@ -164,18 +153,20 @@ impl SensorStore {
 
     fn record_history(&self, name: &str, value: i64) {
         if let Ok(mut history) = self.history.lock() {
-            history
-                .entry(name.to_owned())
-                .and_modify(|entry| {
-                    entry.last2 = entry.last;
-                    entry.last = entry.current;
-                    entry.current = value;
-                })
-                .or_insert(SensorHistory {
-                    current: value,
-                    last: value,
-                    last2: value,
-                });
+            if let Some(entry) = history.get_mut(name) {
+                entry.last2 = entry.last;
+                entry.last = entry.current;
+                entry.current = value;
+            } else {
+                history.insert(
+                    name.to_owned(),
+                    SensorHistory {
+                        current: value,
+                        last: value,
+                        last2: value,
+                    },
+                );
+            }
         }
     }
 
@@ -233,7 +224,7 @@ impl SensorStore {
         names
     }
 
-    fn get_def(&self, name: &str) -> Option<SensorDef> {
+    fn get_def(&self, name: &str) -> Option<Arc<SensorDef>> {
         if let Some(def) = self.defs.read().ok().and_then(|d| d.get(name).cloned()) {
             return Some(def);
         }
@@ -248,17 +239,17 @@ impl SensorStore {
         let Some(def) = self.get_def(name) else {
             return Err(format!("unknown sensor {name}"));
         };
-        match &def {
-            SensorDef::Generic { path } | SensorDef::Simulated { path } => {
+        match def.as_ref() {
+            SensorDef::Generic { path, file } | SensorDef::Simulated { path, file } => {
                 let (value, fresh) = if bypass_cache {
                     self.raw_cache.invalidate(path);
-                    let value = self.read_file_uncached(name, path)?;
+                    let value = self.read_file_uncached(name, path, file)?;
                     self.raw_cache.put(path, value);
                     (value, true)
                 } else if let Some(cached) = self.raw_cache.get(path) {
                     (cached, false)
                 } else {
-                    let value = self.read_file_uncached(name, path)?;
+                    let value = self.read_file_uncached(name, path, file)?;
                     self.raw_cache.put(path, value);
                     (value, true)
                 };
@@ -310,13 +301,13 @@ impl SensorStore {
                     let glitch = last != 0 && (value - last).abs() > 10000;
                     if retries >= 3 || !glitch {
                         if let Ok(mut cache) = self.virtual_cache.lock() {
-                            cache.insert(
-                                name.to_owned(),
-                                VirtualCache {
-                                    value,
-                                    at: Instant::now(),
-                                },
-                            );
+                            let at = Instant::now();
+                            if let Some(entry) = cache.get_mut(name) {
+                                entry.value = value;
+                                entry.at = at;
+                            } else {
+                                cache.insert(name.to_owned(), VirtualCache { value, at });
+                            }
                         }
                         self.record_history(name, value);
                         return Ok(value);
@@ -335,11 +326,12 @@ impl SensorStore {
         (entry.at.elapsed() < VIRTUAL_CACHE_TTL).then_some(entry.value)
     }
 
-    fn read_file_uncached(&self, name: &str, path: &Path) -> Result<i64, String> {
-        let cell = self.files.read().ok().and_then(|f| f.get(name).cloned());
-        let Some(cell) = cell else {
-            return read_i64(path);
-        };
+    fn read_file_uncached(
+        &self,
+        name: &str,
+        path: &Path,
+        cell: &Mutex<Option<File>>,
+    ) -> Result<i64, String> {
         let mut file = cell
             .lock()
             .map_err(|_| format!("sensor {name} file lock poisoned"))?;
@@ -353,14 +345,11 @@ impl SensorStore {
     }
 
     fn read_board_comp(&self) -> i64 {
-        let path = self
-            .root
-            .join("sys/class/thermal/thermal_message/board_sensor_temp_comp");
         let Ok(mut file) = self.board_comp.lock() else {
             return 0;
         };
         if file.is_none() {
-            *file = File::open(path).ok();
+            *file = File::open(&self.board_comp_path).ok();
         }
         file.as_mut()
             .and_then(crate::sysfs::read_i64_file)
@@ -402,16 +391,12 @@ fn scan_thermal_zones(root: &Path) -> Result<HashMap<String, SensorDef>, String>
             sensor_type.to_owned(),
             SensorDef::Generic {
                 path: dir.join("temp"),
+                file: Arc::new(Mutex::new(None)),
             },
         );
     }
 
     Ok(defs)
-}
-
-fn read_i64(path: &Path) -> Result<i64, String> {
-    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    crate::sysfs::read_i64_file(&mut file).ok_or_else(|| format!("{}: read failed", path.display()))
 }
 
 #[cfg(test)]

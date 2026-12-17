@@ -149,9 +149,9 @@ impl SensorSet {
 
     pub fn read_all(&mut self, w: &Weights) -> Reading {
         self.reprobe_missing();
-        let cache = Arc::clone(&self.cache);
-        let t_cpu = Self::read(&mut self.cpu_therm, 25000, &cache);
-        let batt_ps_mc = Self::read_opt(&mut self.batt_temp_node, &cache).map(|v| {
+        let cache = &self.cache;
+        let t_cpu = Self::read(&mut self.cpu_therm, 25000, cache);
+        let batt_ps_mc = Self::read_opt(&mut self.batt_temp_node, cache).map(|v| {
             // power_supply/battery/temp is typically in tenths of °C (e.g. 419 -> 41900 m°C).
             if v > -1000 && v <= 1000 {
                 v * 100
@@ -159,14 +159,14 @@ impl SensorSet {
                 v
             }
         });
-        let t_batt = Self::read_opt(&mut self.battery, &cache)
+        let t_batt = Self::read_opt(&mut self.battery, cache)
             .or(batt_ps_mc)
             .unwrap_or(25000);
-        let t_chg = Self::read(&mut self.charger0, 25000, &cache);
-        let t_wifi = Self::read(&mut self.wifi, 25000, &cache);
-        let t_pa0 = Self::read(&mut self.pa0, 25000, &cache);
-        let t_pa1 = Self::read(&mut self.pa1, 25000, &cache);
-        let t_quiet = Self::read(&mut self.quiet, 25000, &cache);
+        let t_chg = Self::read(&mut self.charger0, 25000, cache);
+        let t_wifi = Self::read(&mut self.wifi, 25000, cache);
+        let t_pa0 = Self::read(&mut self.pa0, 25000, cache);
+        let t_pa1 = Self::read(&mut self.pa1, 25000, cache);
+        let t_quiet = Self::read(&mut self.quiet, 25000, cache);
         let divisor = if w.weight_sum == 0 { 1 } else { w.weight_sum };
         let weighted_sum = i64::from(w.cpu) * i64::from(t_cpu)
             + i64::from(w.batt) * i64::from(t_batt)
@@ -175,7 +175,7 @@ impl SensorSet {
             + i64::from(w.pa0) * i64::from(t_pa0)
             + i64::from(w.pa1) * i64::from(t_pa1)
             + i64::from(w.quiet) * i64::from(t_quiet);
-        let board_comp = Self::read_opt(&mut self.board_comp, &cache).unwrap_or(0);
+        let board_comp = Self::read_opt(&mut self.board_comp, cache).unwrap_or(0);
         let virtual_temp = (weighted_sum / i64::from(divisor)) as i32 + w.compensation + board_comp;
 
         let battery_temp = batt_ps_mc.unwrap_or(t_batt);

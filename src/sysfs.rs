@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,13 +27,13 @@ impl RawCache {
 
     pub(crate) fn put(&self, path: &Path, value: i64) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(
-                path.to_path_buf(),
-                CachedValue {
-                    value,
-                    at: Instant::now(),
-                },
-            );
+            let at = Instant::now();
+            if let Some(entry) = entries.get_mut(path) {
+                entry.value = value;
+                entry.at = at;
+            } else {
+                entries.insert(path.to_path_buf(), CachedValue { value, at });
+            }
         }
     }
 
@@ -80,16 +80,14 @@ impl SysfsNode {
 }
 
 pub fn read_i64_file(file: &mut File) -> Option<i64> {
-    file.seek(SeekFrom::Start(0)).ok()?;
     let mut buf = [0u8; 64];
-    let len = file.read(&mut buf).ok()?;
+    let len = file.read_at(&mut buf, 0).ok()?;
     std::str::from_utf8(&buf[..len]).ok()?.trim().parse().ok()
 }
 
 pub fn read_last_i64_file(file: &mut File) -> Option<i64> {
-    file.seek(SeekFrom::Start(0)).ok()?;
     let mut buf = [0u8; 256];
-    let len = file.read(&mut buf).ok()?;
+    let len = file.read_at(&mut buf, 0).ok()?;
     std::str::from_utf8(&buf[..len])
         .ok()?
         .split_whitespace()

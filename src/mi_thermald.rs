@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -143,10 +143,11 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
         return Ok(());
     }
 
+    let mut sconfig_reader = SysfsI64Reader::new(sconfig.clone());
     let mut mode_watcher = ColorOsModeWatcher::new(&args.sysfs_root);
     let initial_mode = mode_watcher.poll();
     if !args.dry_run {
-        let current = read_i64(&sconfig).unwrap_or(-1);
+        let current = sconfig_reader.read().unwrap_or(-1);
         let desired = match initial_mode {
             // Keep kernel sconfig=-1 untouched when booting in Balanced,
             // only writing 0 if sconfig was previously forced to a non-Balanced mode (>0).
@@ -172,7 +173,7 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     let mut last_virtual_publish: Option<Instant> = None;
     let mut last_publish_error: Option<String> = None;
     // Startup loads the default config (Balanced: sconfig 0 / -1); treat both -1 and 0 as default.
-    let mut last: i64 = read_i64(&sconfig).unwrap_or(0).max(0);
+    let mut last: i64 = sconfig_reader.read().unwrap_or(0).max(0);
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(500));
         if stop.load(Ordering::Relaxed) {
@@ -202,7 +203,7 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
         if !args.dry_run {
             if let Some(mode) = mode_watcher.poll() {
                 let target = mode.sconfig();
-                let cur = read_i64(&sconfig).unwrap_or(-1);
+                let cur = sconfig_reader.read().unwrap_or(-1);
                 if !(target == 0 && cur <= 0) && cur != target {
                     if let Err(err) = fs::write(&sconfig, format!("{target}\n")) {
                         crate::klog(&format!(
@@ -215,7 +216,7 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
                 }
             }
         }
-        let Some(raw_value) = read_i64(&sconfig) else {
+        let Some(raw_value) = sconfig_reader.read() else {
             continue;
         };
         let value = if raw_value < 0 { 0 } else { raw_value };
@@ -478,6 +479,28 @@ fn resolve_named_config(args: &Args, name: &str) -> Option<PathBuf> {
 
 fn read_i64(path: &Path) -> Option<i64> {
     fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()
+}
+
+struct SysfsI64Reader {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl SysfsI64Reader {
+    fn new(path: PathBuf) -> Self {
+        let file = File::open(&path).ok();
+        Self { path, file }
+    }
+
+    fn read(&mut self) -> Option<i64> {
+        if let Some(file) = self.file.as_mut() {
+            if let Some(value) = crate::sysfs::read_i64_file(file) {
+                return Some(value);
+            }
+        }
+        self.file = File::open(&self.path).ok();
+        self.file.as_mut().and_then(crate::sysfs::read_i64_file)
+    }
 }
 
 fn default_config_dir() -> PathBuf {
