@@ -39,11 +39,13 @@ struct VirtualCache {
     at: Instant,
 }
 
+type SensorFiles = Arc<RwLock<HashMap<String, Arc<Mutex<Option<File>>>>>>;
+
 #[derive(Clone, Debug)]
 pub struct SensorStore {
     root: PathBuf,
     defs: Arc<RwLock<HashMap<String, SensorDef>>>,
-    files: Arc<RwLock<HashMap<String, Arc<Mutex<Option<File>>>>>>,
+    files: SensorFiles,
     last_rescan: Arc<Mutex<Option<Instant>>>,
     board_comp: Arc<Mutex<Option<File>>>,
     history: Arc<Mutex<HashMap<String, SensorHistory>>>,
@@ -294,7 +296,9 @@ impl SensorStore {
                 loop {
                     let mut sum = 0;
                     for (member, weight) in members {
-                        let mut value = self.read_inner(member, depth + 1, bypass_cache).unwrap_or(0);
+                        let mut value = self
+                            .read_inner(member, depth + 1, bypass_cache)
+                            .unwrap_or(0);
                         if matches!(value, -40000 | 125000 | 0) {
                             value = self.read_inner(member, depth + 1, true).unwrap_or(0);
                         }
@@ -436,10 +440,8 @@ mod tests {
 
     #[test]
     fn late_appearing_zone_is_rescanned() {
-        let root = std::env::temp_dir().join(format!(
-            "mi_thermald_late_zone_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mi_thermald_late_zone_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let z0 = root.join("sys/class/thermal/thermal_zone0");
         fs::create_dir_all(&z0).unwrap();

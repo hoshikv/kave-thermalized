@@ -7,11 +7,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::algos::{self, Algo};
 use crate::config::{load_text, parse_devices, parse_region_map, parse_thermal, parse_thermal_map};
-use crate::devices::{is_cpu_name, DeviceStore};
+use crate::devices::{is_auto_device, DeviceStore};
 use crate::sysfs::RawCache;
 use crate::thermal_sensors::SensorStore;
 
@@ -120,21 +120,10 @@ struct Runtime {
     algos: Vec<Algo>,
 }
 
-fn reset_cpu_limits(sysfs_root: &Path) {
-    let path = sysfs_root.join("sys/class/thermal/thermal_message/cpu_limits");
-    if path.exists() {
-        for cpu in ["cpu0", "cpu3", "cpu7"] {
-            let _ = fs::write(&path, format!("{cpu} 2147483647"));
-        }
-    }
-}
-
 fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), String> {
-    if !args.dry_run {
-        reset_cpu_limits(&args.sysfs_root);
-    }
     let mut sensors = Arc::new(runtime.sensors);
     let mut devices = Arc::new(runtime.devices);
+    devices.reset_cpu_limits(args.dry_run);
     let mut group = algos::start(
         runtime.algos,
         Arc::clone(&sensors),
@@ -159,7 +148,7 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     if !args.dry_run {
         let current = read_i64(&sconfig).unwrap_or(-1);
         let desired = match initial_mode {
-            // Keep kernel sconfig=-1 untouched when booting in Balanced (matches b88dc9a),
+            // Keep kernel sconfig=-1 untouched when booting in Balanced,
             // only writing 0 if sconfig was previously forced to a non-Balanced mode (>0).
             Some(ColorOsPowerMode::Balanced) if current <= 0 => None,
             Some(mode) => Some(mode.sconfig()),
@@ -177,6 +166,11 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     }
 
     let region_map = region_map_path(&args);
+    let board_sensor_temp = args
+        .sysfs_root
+        .join("sys/class/thermal/thermal_message/board_sensor_temp");
+    let mut last_virtual_publish: Option<Instant> = None;
+    let mut last_publish_error: Option<String> = None;
     // Startup loads the default config (Balanced: sconfig 0 / -1); treat both -1 and 0 as default.
     let mut last: i64 = read_i64(&sconfig).unwrap_or(0).max(0);
     while !stop.load(Ordering::Relaxed) {
@@ -184,13 +178,37 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        if !args.dry_run
+            && last_virtual_publish
+                .map(|at| at.elapsed() >= Duration::from_secs(1))
+                .unwrap_or(true)
+        {
+            last_virtual_publish = Some(Instant::now());
+            if let Ok(temp) = sensors.read("VIRTUAL-SENSOR0") {
+                if let Err(error) = fs::write(&board_sensor_temp, format!("{temp}\n")) {
+                    let message = error.to_string();
+                    if last_publish_error.as_deref() != Some(message.as_str()) {
+                        crate::klog(&format!(
+                            "publish board_sensor_temp -> {} failed: {error}",
+                            board_sensor_temp.display()
+                        ));
+                        last_publish_error = Some(message);
+                    }
+                } else {
+                    last_publish_error = None;
+                }
+            }
+        }
         if !args.dry_run {
             if let Some(mode) = mode_watcher.poll() {
                 let target = mode.sconfig();
                 let cur = read_i64(&sconfig).unwrap_or(-1);
                 if !(target == 0 && cur <= 0) && cur != target {
                     if let Err(err) = fs::write(&sconfig, format!("{target}\n")) {
-                        crate::klog(&format!("coloros mode {:?} -> sconfig={target} failed: {err}", mode));
+                        crate::klog(&format!(
+                            "coloros mode {:?} -> sconfig={target} failed: {err}",
+                            mode
+                        ));
                     } else {
                         crate::klog(&format!("coloros mode {:?} -> sconfig={target}", mode));
                     }
@@ -236,9 +254,7 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
                     runtime
                         .devices
                         .reset_unused_from(&devices, &active_devices, args.dry_run);
-                    if !args.dry_run {
-                        reset_cpu_limits(&args.sysfs_root);
-                    }
+                    runtime.devices.reset_cpu_limits(args.dry_run);
                     runtime.sensors.copy_state_from(&sensors);
                     let Runtime {
                         algos,
@@ -373,7 +389,7 @@ fn build_runtime(args: &Args, config_path: &Path) -> Result<Runtime, String> {
 
     for algo in &algos {
         for device in &algo.devices {
-            if is_cpu_name(device) || device.starts_with("VIRTUAL-SENSOR") {
+            if is_auto_device(device) {
                 devices.ensure(&args.sysfs_root, device);
             }
         }
@@ -485,10 +501,10 @@ enum ColorOsPowerMode {
 impl ColorOsPowerMode {
     fn sconfig(self) -> i64 {
         match self {
-            Self::PowerSaving => 5,       // thermal-phone.conf (cool battery saver)
-            Self::Balanced => 0,          // thermal-normal.conf (cool 34-38C daily)
-            Self::HighPerformance => 501, // thermal-hp-mgame.conf (46C ceiling)
-            Self::ProGamer => 6,          // thermal-nolimits.conf (50-51C uncapped gaming)
+            Self::PowerSaving => 8,       // thermal-phone.conf
+            Self::Balanced => 0,          // thermal-normal.conf
+            Self::HighPerformance => 520, // thermal-hp-mgame.conf
+            Self::ProGamer => 10,         // thermal-nolimits.conf
         }
     }
 }
@@ -502,6 +518,7 @@ struct ColorOsModeWatcher {
     high_perf: bool,
     gt_mode: bool,
     low_power: bool,
+    low_power_global: bool,
     last_mode: Option<ColorOsPowerMode>,
 }
 
@@ -528,6 +545,7 @@ impl ColorOsModeWatcher {
             high_perf: false,
             gt_mode: false,
             low_power: false,
+            low_power_global: false,
             last_mode: None,
         }
     }
@@ -550,14 +568,19 @@ impl ColorOsModeWatcher {
             if self.last_system_mtime != Some(mtime) {
                 self.last_system_mtime = Some(mtime);
                 if let Ok(bytes) = fs::read(&self.system_xml) {
-                    let hp = abx_setting_value(&bytes, "high_performance_mode_on")
-                        .as_deref()
+                    let hp = abx_setting_value(&bytes, "high_performance_mode_on").as_deref()
                         == Some("1");
-                    let gt = abx_setting_value(&bytes, "gt_mode_state_setting")
-                        .as_deref()
-                        == Some("1");
-                    self.high_perf = hp;
+                    let speed_mode = abx_setting_value(&bytes, "speed_mode")
+                        .is_some_and(|value| !value.is_empty() && value != "0");
+                    let gt =
+                        abx_setting_value(&bytes, "gt_mode_state_setting").as_deref() == Some("1");
+                    let power_save_open =
+                        abx_setting_value(&bytes, "POWER_SAVE_MODE_OPEN").as_deref() == Some("1");
+                    let low_power_level = abx_setting_value(&bytes, "low_power_level_state")
+                        .is_some_and(|value| !value.is_empty() && value != "0");
+                    self.high_perf = hp || speed_mode;
                     self.gt_mode = gt;
+                    self.low_power = power_save_open || low_power_level;
                     changed = true;
                 }
             }
@@ -567,7 +590,7 @@ impl ColorOsModeWatcher {
             if self.last_global_mtime != Some(mtime) {
                 self.last_global_mtime = Some(mtime);
                 if let Ok(bytes) = fs::read(&self.global_xml) {
-                    self.low_power =
+                    self.low_power_global =
                         abx_setting_value(&bytes, "low_power").as_deref() == Some("1");
                     changed = true;
                 }
@@ -581,7 +604,7 @@ impl ColorOsModeWatcher {
             return None;
         }
 
-        let mode = if self.low_power {
+        let mode = if self.low_power || self.low_power_global {
             ColorOsPowerMode::PowerSaving
         } else if self.gt_mode {
             ColorOsPowerMode::ProGamer
@@ -607,11 +630,7 @@ pub(crate) fn open_settings_inotify(dir: &Path) -> Option<RawFd> {
         return None;
     }
     let wd = unsafe {
-        libc::inotify_add_watch(
-            fd,
-            c_dir.as_ptr(),
-            libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE,
-        )
+        libc::inotify_add_watch(fd, c_dir.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE)
     };
     if wd < 0 {
         unsafe {
@@ -682,7 +701,7 @@ mod tests {
 
     #[test]
     fn parses_abx_setting_value() {
-        // Real ABX slice from peridot settings_system.xml: high_performance_mode_on = "1"
+        // ABX slice from settings_system.xml: high_performance_mode_on = "1"
         let sample: &[u8] = &[
             0x2f, 0x00, 0x04, 0x00, 0x18, b'h', b'i', b'g', b'h', b'_', b'p', b'e', b'r', b'f',
             b'o', b'r', b'm', b'a', b'n', b'c', b'e', b'_', b'm', b'o', b'd', b'e', b'_', b'o',
