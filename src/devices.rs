@@ -28,6 +28,8 @@ pub struct Device {
     pub limit: Option<i64>,
     pub last: Option<i64>,
     last_applied: Option<i64>,
+    boost_target: Option<i64>,
+    boost_saved: Option<i64>,
     write_name: Option<String>,
     requests: HashMap<u32, i64>,
 }
@@ -64,6 +66,8 @@ impl DeviceStore {
                 limit: None,
                 last: None,
                 last_applied: None,
+                boost_target: None,
+                boost_saved: None,
                 write_name,
                 requests: HashMap::new(),
             };
@@ -142,11 +146,57 @@ impl DeviceStore {
             limit: None,
             last: None,
             last_applied: None,
+            boost_target: None,
+            boost_saved: None,
             write_name,
             requests: HashMap::new(),
         };
         self.devices
             .insert(name.to_owned(), Arc::new(Mutex::new(device)));
+    }
+
+    pub fn is_boost_allowed(&self) -> bool {
+        self.devices
+            .get("boost_limit")
+            .and_then(|device| device.lock().ok())
+            .map(|device| device.last.unwrap_or(device.def_target) == 0)
+            .unwrap_or(true)
+    }
+
+    pub fn apply_boost(&self, name: &str, level: i64) {
+        let Some(device) = self.devices.get(name) else {
+            return;
+        };
+        let Ok(mut device) = device.lock() else {
+            return;
+        };
+        if !matches!(device.kind, DeviceKind::CpuFreq | DeviceKind::CpuHotplug) {
+            return;
+        }
+        if device.boost_target == Some(level) {
+            return;
+        }
+        if device.boost_target.is_none() {
+            device.boost_saved = Some(device.last_applied.unwrap_or(device.def_target));
+        }
+        device.boost_target = Some(level);
+        let _ = write_device(&device, level);
+    }
+
+    pub fn restore_all_boosts(&self) {
+        for device in self.devices.values() {
+            let Ok(mut device) = device.lock() else {
+                continue;
+            };
+            if device.boost_target.is_none()
+                || !matches!(device.kind, DeviceKind::CpuFreq | DeviceKind::CpuHotplug)
+            {
+                continue;
+            }
+            let saved = device.boost_saved.take().unwrap_or(device.def_target);
+            device.boost_target = None;
+            let _ = write_device(&device, saved);
+        }
     }
 
     pub fn reset_cpu_limits(&self, dry_run: bool) {
@@ -269,7 +319,9 @@ impl DeviceStore {
             "{name}: requested={target} effective={effective} applied={applied} previous={:?}",
             device.last
         ));
-        if !dry_run {
+        if device.boost_target.is_some() {
+            device.boost_saved = Some(applied);
+        } else if !dry_run {
             if let Some(path) = &device.path {
                 if let Err(error) = write_device(&device, applied) {
                     #[cfg(feature = "debug-log")]
@@ -642,6 +694,41 @@ mod tests {
         assert!(is_auto_device("VIRTUAL-SENSOR0"));
         assert!(is_auto_device("boost_limit"));
         assert!(!is_auto_device("gpu"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boost_overrides_cpu_and_restores() {
+        let root = std::env::temp_dir().join(format!("mi_thermald_boost_{}", std::process::id()));
+        let limits = root.join("sys/class/thermal/thermal_message/cpu_limits");
+        let online = root.join("sys/devices/system/cpu/cpu4/online");
+        fs::create_dir_all(limits.parent().unwrap()).unwrap();
+        fs::create_dir_all(online.parent().unwrap()).unwrap();
+        fs::write(&limits, "").unwrap();
+        fs::write(&online, "1").unwrap();
+
+        let mut store = DeviceStore::new(&root, &[]);
+        store.ensure(&root, "cpu4");
+        store.ensure(&root, "hotplug_cpu4");
+        store.ensure(&root, "boost_limit");
+
+        assert_eq!(store.set_target("cpu4", 1881600, false).unwrap(), 1881600);
+        store.apply_boost("cpu4", 2496000);
+        assert_eq!(fs::read_to_string(&limits).unwrap(), "cpu4 2496000");
+        assert_eq!(store.set_target("cpu4", 1555200, false).unwrap(), 1555200);
+        assert_eq!(fs::read_to_string(&limits).unwrap(), "cpu4 2496000");
+        store.restore_all_boosts();
+        assert_eq!(fs::read_to_string(&limits).unwrap(), "cpu4 1555200");
+
+        assert_eq!(store.set_target("hotplug_cpu4", 1, false).unwrap(), 1);
+        store.apply_boost("hotplug_cpu4", 0);
+        assert_eq!(fs::read_to_string(&online).unwrap(), "1");
+        store.restore_all_boosts();
+        assert_eq!(fs::read_to_string(&online).unwrap(), "0");
+
+        assert!(store.is_boost_allowed());
+        store.set_target("boost_limit", 1, false).unwrap();
+        assert!(!store.is_boost_allowed());
         let _ = fs::remove_dir_all(&root);
     }
 }

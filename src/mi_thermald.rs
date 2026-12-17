@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::env;
+use std::ffi::CString;
 use std::fs::{self, File};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -143,6 +144,24 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
         return Ok(());
     }
 
+    let boost_devices = Arc::new(Mutex::new(Arc::clone(&devices)));
+    let boost_wake = if !args.dry_run {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd >= 0 {
+            let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+            start_boost_monitor(
+                Arc::clone(&boost_devices),
+                args.sysfs_root.clone(),
+                Arc::clone(&wake),
+            );
+            Some(wake)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut sconfig_reader = SysfsI64Reader::new(sconfig.clone());
     let mut mode_watcher = ColorOsModeWatcher::new(&args.sysfs_root);
     let initial_mode = mode_watcher.poll();
@@ -265,6 +284,9 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
                     } = runtime;
                     let new_sensors = Arc::new(new_sensors);
                     let new_devices = Arc::new(new_devices);
+                    if let Ok(mut current) = boost_devices.lock() {
+                        *current = Arc::clone(&new_devices);
+                    }
                     group = algos::start(
                         algos,
                         Arc::clone(&new_sensors),
@@ -287,7 +309,167 @@ fn watch(args: Options, runtime: Runtime, stop: Arc<AtomicBool>) -> Result<(), S
     }
 
     group.stop();
+    devices.restore_all_boosts();
+    if let Some(wake) = boost_wake.as_ref() {
+        let one: u64 = 1;
+        unsafe {
+            libc::write(
+                wake.as_raw_fd(),
+                (&one as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
     Ok(())
+}
+
+fn start_boost_monitor(
+    devices: Arc<Mutex<Arc<DeviceStore>>>,
+    sysfs_root: PathBuf,
+    wake: Arc<OwnedFd>,
+) {
+    let path = sysfs_root.join("sys/class/thermal/thermal_message/boost");
+    let _ = thread::Builder::new()
+        .name("mi-thermald-boost".into())
+        .spawn(move || {
+            let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+                return;
+            };
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return;
+            }
+            let wd = unsafe {
+                libc::inotify_add_watch(fd, cpath.as_ptr(), libc::IN_MODIFY | libc::IN_CLOSE_WRITE)
+            };
+            if wd < 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+                return;
+            }
+
+            let mut deadline: Option<Instant> = None;
+            let mut buf = [0u8; 1024];
+            loop {
+                if let Some(due) = deadline {
+                    if Instant::now() >= due {
+                        restore_boosts(&devices);
+                        deadline = None;
+                    }
+                }
+                let timeout_ms = match deadline {
+                    Some(due) => {
+                        let remaining = due.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            0
+                        } else {
+                            remaining.as_millis().clamp(1, i32::MAX as u128) as i32
+                        }
+                    }
+                    None => -1,
+                };
+                let mut pfds = [
+                    libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                if pfds[1].revents != 0 {
+                    break;
+                }
+                if pfds[0].revents != 0 {
+                    loop {
+                        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if n <= 0 {
+                            break;
+                        }
+                    }
+                    if let Ok(text) = fs::read_to_string(&path) {
+                        handle_boost_command(&devices, text.trim(), &mut deadline);
+                    }
+                }
+            }
+            unsafe {
+                libc::close(fd);
+            }
+        });
+}
+
+fn restore_boosts(devices: &Arc<Mutex<Arc<DeviceStore>>>) {
+    if let Ok(current) = devices.lock() {
+        current.restore_all_boosts();
+    }
+}
+
+fn handle_boost_command(
+    devices: &Arc<Mutex<Arc<DeviceStore>>>,
+    text: &str,
+    deadline: &mut Option<Instant>,
+) {
+    let Ok(current) = devices.lock() else {
+        return;
+    };
+    let store = &**current;
+    let mut boost_en = 0i64;
+    let mut time_ms = 0i64;
+    let mut cpumask: Option<u32> = None;
+    let mut cpus = Vec::new();
+    for token in text.split_whitespace() {
+        if let Some(value) = token.strip_prefix("boost:") {
+            boost_en = value.parse().unwrap_or(0);
+        } else if let Some(value) = token.strip_prefix("time:") {
+            time_ms = value.parse().unwrap_or(0);
+        } else if let Some(value) = token.strip_prefix("cpumask:") {
+            cpumask =
+                u32::from_str_radix(value.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                    .ok();
+        } else if let Some((name, freq)) = token.split_once(':') {
+            if name.starts_with("cpu") {
+                if let Ok(freq) = freq.parse::<i64>() {
+                    cpus.push((name.to_owned(), freq));
+                }
+            }
+        }
+    }
+
+    if boost_en == 0 {
+        store.restore_all_boosts();
+        *deadline = None;
+        return;
+    }
+    if !store.is_boost_allowed() {
+        return;
+    }
+    if let Some(mask) = cpumask {
+        for cpu in 0..8u32 {
+            if mask & (1 << cpu) != 0 {
+                store.apply_boost(&format!("hotplug_cpu{cpu}"), 0);
+            }
+        }
+    }
+    for (name, freq) in cpus {
+        store.apply_boost(&name, freq);
+    }
+    if time_ms > 0 {
+        *deadline = Some(Instant::now() + Duration::from_millis(time_ms as u64));
+    }
 }
 
 fn initial_config_path(args: &Args) -> PathBuf {
@@ -386,6 +568,10 @@ fn build_runtime(args: &Args, config_path: &Path) -> Result<Runtime, String> {
     let raw_cache = args.raw_cache.clone().unwrap_or_default();
     let sensors = SensorStore::with_cache(&args.sysfs_root, &thermal, raw_cache)?;
     let mut devices = DeviceStore::new(&args.sysfs_root, &device_configs);
+    for cpu in 0..=7 {
+        devices.ensure(&args.sysfs_root, &format!("cpu{cpu}"));
+        devices.ensure(&args.sysfs_root, &format!("hotplug_cpu{cpu}"));
+    }
     let mut algos = Algo::from_config(&thermal);
 
     for algo in &algos {
