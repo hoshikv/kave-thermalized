@@ -92,7 +92,18 @@ struct SensorSpec {
     name: &'static str,
     ty: TemperatureType,
     kind: SensorKind,
-    hot: [i32; 6],
+    hot: [Option<i32>; 6],
+    cold: [Option<i32>; 6],
+}
+
+const NO_THRESHOLDS: [Option<i32>; 6] = [None; 6];
+
+const fn hot_thresholds(severe: i32, shutdown: i32) -> [Option<i32>; 6] {
+    [None, None, Some(severe), None, None, Some(shutdown)]
+}
+
+const fn cold_thresholds(severe: i32, shutdown: i32) -> [Option<i32>; 6] {
+    [None, None, Some(severe), None, None, Some(shutdown)]
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +111,7 @@ enum SensorKind {
     Zone(&'static str),
     VirtualSkin,
     BatteryPs,
+    Ibat,
     Socd,
     Vbat,
 }
@@ -108,136 +120,156 @@ static SPECS: &[SensorSpec] = &[
     SensorSpec {
         name: "CPU0",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-0-0-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-0-0"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU1",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-0-1-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-0-1"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU2",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-0-2-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-0-2"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU3",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-1-0-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-0-3"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU4",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-1-1-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-1-0"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU5",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-1-2-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-1-2"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU6",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-1-3-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-1-4"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "CPU7",
         ty: TemperatureType::CPU,
-        kind: SensorKind::Zone("cpu-2-0-0"),
-        hot: [70000, 80000, 90000, 98000, 105000, 115000],
+        kind: SensorKind::Zone("cpu-1-6"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "GPU0",
         ty: TemperatureType::GPU,
         kind: SensorKind::Zone("gpuss-0"),
-        hot: [60000, 70000, 80000, 90000, 100000, 110000],
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "GPU1",
         ty: TemperatureType::GPU,
         kind: SensorKind::Zone("gpuss-1"),
-        hot: [60000, 70000, 80000, 90000, 100000, 110000],
-    },
-    SensorSpec {
-        name: "GPU2",
-        ty: TemperatureType::GPU,
-        kind: SensorKind::Zone("gpuss-2"),
-        hot: [60000, 70000, 80000, 90000, 100000, 110000],
-    },
-    SensorSpec {
-        name: "GPU3",
-        ty: TemperatureType::GPU,
-        kind: SensorKind::Zone("gpuss-3"),
-        hot: [60000, 70000, 80000, 90000, 100000, 110000],
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "nsp0",
         ty: TemperatureType::NPU,
-        kind: SensorKind::Zone("nsphvx-0"),
-        hot: [65000, 75000, 85000, 95000, 105000, 115000],
+        kind: SensorKind::Zone("nspss-0"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "nsp1",
         ty: TemperatureType::NPU,
-        kind: SensorKind::Zone("nsphvx-1"),
-        hot: [65000, 75000, 85000, 95000, 105000, 115000],
+        kind: SensorKind::Zone("nspss-1"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "nsp2",
         ty: TemperatureType::NPU,
-        kind: SensorKind::Zone("nsphmx-0"),
-        hot: [65000, 75000, 85000, 95000, 105000, 115000],
+        kind: SensorKind::Zone("nspss-2"),
+        hot: hot_thresholds(95000, 115000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
-        name: "nsp3",
-        ty: TemperatureType::NPU,
-        kind: SensorKind::Zone("nsphmx-1"),
-        hot: [65000, 75000, 85000, 95000, 105000, 115000],
-    },
-    SensorSpec {
-        name: "battery",
-        ty: TemperatureType::BATTERY,
-        kind: SensorKind::BatteryPs,
-        hot: [43000, 45000, 48000, 50000, 52000, 55000],
+        name: "ibat",
+        ty: TemperatureType::BCL_CURRENT,
+        kind: SensorKind::Ibat,
+        hot: hot_thresholds(6000, 7500),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "skin",
         ty: TemperatureType::SKIN,
         kind: SensorKind::VirtualSkin,
-        hot: [46000, 50000, 54000, 58000, 62000, 66000],
+        hot: hot_thresholds(55000, 95000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
-        name: "shell_skin",
-        ty: TemperatureType::SKIN,
-        kind: SensorKind::VirtualSkin,
-        hot: [46000, 50000, 54000, 58000, 62000, 66000],
-    },
-    SensorSpec {
-        name: "socd",
-        ty: TemperatureType::BCL_PERCENTAGE,
-        kind: SensorKind::Socd,
-        hot: [65000, 75000, 85000, 95000, 105000, 115000],
+        name: "battery",
+        ty: TemperatureType::BATTERY,
+        kind: SensorKind::BatteryPs,
+        hot: hot_thresholds(80000, 90000),
+        cold: NO_THRESHOLDS,
     },
     SensorSpec {
         name: "vbat",
         ty: TemperatureType::BCL_VOLTAGE,
         kind: SensorKind::Vbat,
-        hot: [4200, 4300, 4400, 4500, 4600, 4700],
+        hot: NO_THRESHOLDS,
+        cold: cold_thresholds(3200, 3000),
+    },
+    SensorSpec {
+        name: "socd",
+        ty: TemperatureType::BCL_PERCENTAGE,
+        kind: SensorKind::Socd,
+        hot: hot_thresholds(90, 99),
+        cold: NO_THRESHOLDS,
     },
 ];
 
-fn compute_severity(value_mc: i32, hot: &[i32; 6]) -> i32 {
+fn threshold_divisor(spec: &SensorSpec) -> i32 {
+    if matches!(spec.kind, SensorKind::Socd) {
+        1
+    } else {
+        1000
+    }
+}
+
+fn compute_severity(raw: i32, spec: &SensorSpec) -> i32 {
     let mut s = 0;
-    for (i, th) in hot.iter().enumerate() {
-        if value_mc >= *th {
-            s = i as i32 + 1;
+    if spec.hot.iter().any(Option::is_some) {
+        for (i, th) in spec.hot.iter().enumerate() {
+            if let Some(th) = th {
+                if raw >= *th {
+                    s = i as i32 + 1;
+                }
+            }
+        }
+    } else {
+        for (i, th) in spec.cold.iter().enumerate() {
+            if let Some(th) = th {
+                if raw <= *th {
+                    s = i as i32 + 1;
+                }
+            }
         }
     }
     s
@@ -270,17 +302,20 @@ pub fn update_from_reading(
     }
 
     for (spec, temperature) in SPECS.iter().zip(temps.iter_mut()) {
-        let (raw_mc, value_f32): (i32, f32) = match spec.kind {
+        let (raw, value): (i32, f32) = match spec.kind {
             SensorKind::Zone(z) => {
-                let v = zone_reader(z).unwrap_or(25000.0);
-                (v as i32, v / 1000.0)
+                let v = zone_reader(z).unwrap_or(25000.0) as i32;
+                (v, v as f32 / 1000.0)
             }
             SensorKind::VirtualSkin => (r.virtual_temp, r.virtual_temp as f32 / 1000.0),
             SensorKind::BatteryPs => (r.battery_temp, r.battery_temp as f32 / 1000.0),
+            SensorKind::Ibat => {
+                let v = zone_reader("pm8350b-ibat-lvl0").unwrap_or(0.0) as i32;
+                (v, v as f32 / 1000.0)
+            }
             SensorKind::Socd => {
-                let v = zone_reader("socd").unwrap_or(25000.0) as i32;
-                let mc = if v > 1000 { v } else { v * 1000 };
-                (mc, mc as f32 / 1000.0)
+                let v = zone_reader("socd").unwrap_or(0.0) as i32;
+                (v, v as f32)
             }
             SensorKind::Vbat => {
                 let v = zone_reader("vbat").unwrap_or(3800.0) as i32;
@@ -288,10 +323,10 @@ pub fn update_from_reading(
                 (mv, mv as f32 / 1000.0)
             }
         };
-        let severity = sev_enum(compute_severity(raw_mc, &spec.hot));
+        let severity = sev_enum(compute_severity(raw, spec));
         let old_severity = sev_to_int(&temperature.throttlingStatus);
         let new_severity = sev_to_int(&severity);
-        temperature.value = value_f32;
+        temperature.value = value;
         temperature.throttlingStatus = severity;
         if old_severity != new_severity {
             changed = true;
@@ -334,49 +369,55 @@ pub fn update_from_reading(
 
     events
 }
-
 fn build_thresholds() -> Vec<TemperatureThreshold> {
     SPECS
         .iter()
-        .map(|s| TemperatureThreshold {
-            coldThrottlingThresholds: vec![],
-            hotThrottlingThresholds: s.hot.iter().map(|v| *v as f32 / 1000.0).collect(),
-            name: s.name.to_string(),
-            r#type: s.ty,
+        .map(|s| {
+            let divisor = threshold_divisor(s) as f32;
+            let hot: Vec<f32> = s
+                .hot
+                .iter()
+                .map(|value| value.map_or(f32::NAN, |v| v as f32 / divisor))
+                .collect();
+            let cold: Vec<f32> = if s.cold.iter().any(Option::is_some) {
+                s.cold
+                    .iter()
+                    .map(|value| value.map_or(f32::NAN, |v| v as f32 / divisor))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            TemperatureThreshold {
+                coldThrottlingThresholds: cold,
+                hotThrottlingThresholds: if s.hot.iter().any(Option::is_some) {
+                    hot
+                } else {
+                    Vec::new()
+                },
+                name: s.name.to_string(),
+                r#type: s.ty,
+            }
         })
         .collect()
 }
-
 fn build_cooling_devices() -> Vec<CoolingDevice> {
-    vec![
-        CoolingDevice {
-            name: "cpufreq-cpu0".to_string(),
-            r#type: CoolingType::CPU,
-            value: 0,
-        },
-        CoolingDevice {
-            name: "cpufreq-cpu3".to_string(),
-            r#type: CoolingType::CPU,
-            value: 0,
-        },
-        CoolingDevice {
-            name: "cpufreq-cpu7".to_string(),
-            r#type: CoolingType::CPU,
-            value: 0,
-        },
-        CoolingDevice {
-            name: "gpu".to_string(),
-            r#type: CoolingType::GPU,
-            value: 0,
-        },
-        CoolingDevice {
-            name: "battery".to_string(),
-            r#type: CoolingType::BATTERY,
-            value: 0,
-        },
+    [
+        ("thermal-cpufreq-0", CoolingType::CPU),
+        ("thermal-cpufreq-1", CoolingType::CPU),
+        ("thermal-cpufreq-2", CoolingType::CPU),
+        ("thermal-devfreq-0", CoolingType::GPU),
+        ("cdsp_hw", CoolingType::NPU),
+        ("cdsp", CoolingType::NPU),
+        ("battery", CoolingType::BATTERY),
     ]
+    .into_iter()
+    .map(|(name, ty)| CoolingDevice {
+        name: name.to_string(),
+        r#type: ty,
+        value: 0,
+    })
+    .collect()
 }
-
 pub fn refresh_cooling_devices(shared: &Arc<SharedState>, states: &[(&str, i64)]) {
     let mut list = shared.cooling_devices.write().unwrap();
     for (name, val) in states {
@@ -532,5 +573,50 @@ impl IThermal for ThermalServiceImpl {
         let mut entries = self.shared.callbacks.entries.lock().unwrap();
         entries.retain(|e| e.cb.as_binder() != arg_callback.as_binder());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str) -> &'static SensorSpec {
+        SPECS.iter().find(|spec| spec.name == name).unwrap()
+    }
+
+    #[test]
+    fn marble_sensor_thresholds_match_stock_config() {
+        let cpu = build_thresholds();
+        let cpu0 = cpu.iter().find(|t| t.name == "CPU0").unwrap();
+        assert_eq!(cpu0.hotThrottlingThresholds[2], 95.0);
+        assert_eq!(cpu0.hotThrottlingThresholds[5], 115.0);
+        assert!(cpu0.hotThrottlingThresholds[0].is_nan());
+
+        let battery = cpu.iter().find(|t| t.name == "battery").unwrap();
+        assert_eq!(battery.hotThrottlingThresholds[2], 80.0);
+        assert_eq!(battery.hotThrottlingThresholds[5], 90.0);
+
+        let vbat = cpu.iter().find(|t| t.name == "vbat").unwrap();
+        assert!(vbat.hotThrottlingThresholds.is_empty());
+        assert_eq!(vbat.coldThrottlingThresholds[2], 3.2);
+        assert_eq!(vbat.coldThrottlingThresholds[5], 3.0);
+
+        let socd = cpu.iter().find(|t| t.name == "socd").unwrap();
+        assert_eq!(socd.hotThrottlingThresholds[2], 90.0);
+        assert_eq!(socd.hotThrottlingThresholds[5], 99.0);
+    }
+
+    #[test]
+    fn severity_respects_hot_and_cold_thresholds() {
+        assert_eq!(compute_severity(94999, spec("CPU0")), 0);
+        assert_eq!(compute_severity(95000, spec("CPU0")), 3);
+        assert_eq!(compute_severity(115000, spec("CPU0")), 6);
+        assert_eq!(compute_severity(3999, spec("vbat")), 0);
+        assert_eq!(compute_severity(3200, spec("vbat")), 3);
+        assert_eq!(compute_severity(3000, spec("vbat")), 6);
+        assert_eq!(compute_severity(90, spec("socd")), 3);
+        assert_eq!(compute_severity(99, spec("socd")), 6);
+        assert_eq!(compute_severity(6000, spec("ibat")), 3);
+        assert_eq!(compute_severity(7500, spec("ibat")), 6);
     }
 }

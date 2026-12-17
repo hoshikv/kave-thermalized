@@ -15,6 +15,7 @@ pub struct SensorSet {
     quiet: Option<SysfsNode>,
     conn: Option<SysfsNode>,
     batt_temp_node: Option<SysfsNode>,
+    board_comp: Option<SysfsNode>,
     last_reprobe: Option<Instant>,
 }
 
@@ -37,17 +38,17 @@ pub struct Weights {
 
 impl Default for Weights {
     fn default() -> Self {
-        // Matches stock peridot VIRTUAL-SENSOR0 in thermal-normal.conf.
+        // Matches stock marble VIRTUAL-SENSOR0 in thermal-normal.conf.
         Self {
-            cpu: -26,
-            batt: 301,
-            chg: 147,
-            wifi: 330,
-            pa0: 36,
-            pa1: 119,
-            quiet: -2,
+            cpu: 186,
+            batt: 177,
+            chg: 160,
+            wifi: -210,
+            pa0: -35,
+            pa1: 125,
+            quiet: 529,
             weight_sum: 1000,
-            compensation: 2015,
+            compensation: 1045,
         }
     }
 }
@@ -68,6 +69,9 @@ impl SensorSet {
             quiet: open_zone("quiet_therm"),
             conn: open_zone("conn_therm"),
             batt_temp_node: SysfsNode::open("/sys/class/power_supply/battery/temp"),
+            board_comp: SysfsNode::open(
+                "/sys/class/thermal/thermal_message/board_sensor_temp_comp",
+            ),
             last_reprobe: None,
         }
     }
@@ -129,6 +133,10 @@ impl SensorSet {
                 crate::klog("late-probed power_supply/battery/temp");
             }
         }
+        if self.board_comp.is_none() {
+            self.board_comp =
+                SysfsNode::open("/sys/class/thermal/thermal_message/board_sensor_temp_comp");
+        }
     }
 
     fn read_opt(node: &mut Option<SysfsNode>, cache: &RawCache) -> Option<i32> {
@@ -167,7 +175,8 @@ impl SensorSet {
             + i64::from(w.pa0) * i64::from(t_pa0)
             + i64::from(w.pa1) * i64::from(t_pa1)
             + i64::from(w.quiet) * i64::from(t_quiet);
-        let virtual_temp = (weighted_sum / i64::from(divisor)) as i32 + w.compensation;
+        let board_comp = Self::read_opt(&mut self.board_comp, &cache).unwrap_or(0);
+        let virtual_temp = (weighted_sum / i64::from(divisor)) as i32 + w.compensation + board_comp;
 
         let battery_temp = batt_ps_mc.unwrap_or(t_batt);
 

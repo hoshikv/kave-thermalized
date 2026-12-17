@@ -82,7 +82,7 @@ fn binder_thread(shared: Arc<hal::SharedState>) {
 struct PublishCache {
     raw_cache: Arc<RawCache>,
     zones: HashMap<String, Option<SysfsNode>>,
-    cooling: [(&'static str, &'static str, Option<SysfsNode>); 5],
+    cooling: [(&'static str, &'static str, Option<SysfsNode>); 7],
     last_reprobe: Option<std::time::Instant>,
 }
 
@@ -92,10 +92,12 @@ impl PublishCache {
             raw_cache,
             zones: HashMap::new(),
             cooling: [
-                ("cpufreq-cpu0", "cpu-cluster0"),
-                ("cpufreq-cpu3", "cpu-cluster1"),
-                ("cpufreq-cpu7", "cpu-cluster2"),
-                ("gpu", "gpu"),
+                ("thermal-cpufreq-0", "thermal-cpufreq-0"),
+                ("thermal-cpufreq-1", "thermal-cpufreq-1"),
+                ("thermal-cpufreq-2", "thermal-cpufreq-2"),
+                ("thermal-devfreq-0", "thermal-devfreq-0"),
+                ("cdsp_hw", "cdsp_hw"),
+                ("cdsp", "cdsp"),
                 ("battery", "battery"),
             ]
             .map(|(name, kind)| {
@@ -126,7 +128,7 @@ impl PublishCache {
         value
     }
 
-    fn cooling_states(&mut self) -> [(&'static str, i64); 5] {
+    fn cooling_states(&mut self) -> [(&'static str, i64); 7] {
         let should_reprobe = self.cooling.iter().any(|(_, _, n)| n.is_none())
             && self
                 .last_reprobe
@@ -140,7 +142,7 @@ impl PublishCache {
                 }
             }
         }
-        let mut states = [("", 0); 5];
+        let mut states = [("", 0); 7];
         for (state, (name, _, node)) in states.iter_mut().zip(self.cooling.iter_mut()) {
             let value = node
                 .as_mut()
